@@ -23,7 +23,7 @@ import com.github.anrimian.musicplayer.ui.common.format.getRemoteViewPlayerState
 import com.github.anrimian.musicplayer.ui.common.theme.AppTheme
 import com.github.anrimian.musicplayer.ui.notifications.MediaNotificationsDisplayer
 import com.github.anrimian.musicplayer.ui.notifications.NotificationsDisplayer
-import com.github.anrimian.musicplayer.ui.learning.LearningStore
+import com.github.anrimian.musicplayer.data.listening.LearningStore
 import io.reactivex.rxjava3.android.schedulers.AndroidSchedulers
 import io.reactivex.rxjava3.core.Observable
 import io.reactivex.rxjava3.disposables.CompositeDisposable

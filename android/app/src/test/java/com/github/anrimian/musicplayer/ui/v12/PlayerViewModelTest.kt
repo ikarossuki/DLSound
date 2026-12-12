@@ -1,17 +1,24 @@
 package com.github.anrimian.musicplayer.ui.v12
 
+import com.github.anrimian.musicplayer.core.library.AudioTrack
+import com.github.anrimian.musicplayer.core.library.BrowserLocation
+import com.github.anrimian.musicplayer.core.library.LibrarySort
+import com.github.anrimian.musicplayer.core.library.ResolveResumePoint
+import com.github.anrimian.musicplayer.core.library.Work
+import com.github.anrimian.musicplayer.core.subtitles.SubtitleMode
+import com.github.anrimian.musicplayer.data.listening.BackupMatches
+import com.github.anrimian.musicplayer.data.listening.backupMetadata
 import org.junit.jupiter.api.Assertions.*
-import com.github.anrimian.musicplayer.ui.learning.SubtitleMode
 import org.junit.jupiter.api.Test
 
 class PlayerViewModelTest {
-    private val audio = NativeAudio("17", "Track", "Artist", 9500L, fileName = "01.wav",
+    private val audio = AudioTrack("17", "Track", "Artist", 9500L, fileName = "01.wav",
         folder = "/storage/emulated/0/Album", size = 6300L)
     private val first = NativeQueueEntry("40", audio)
     private val duplicate = NativeQueueEntry("41", audio)
 
     @Test fun queueSelectionFollowsEntryIdentityAcrossReorders() {
-        val player = PlayerViewModel()
+        val player = PlayerViewModel(ResolveResumePoint { null })
         player.queue(listOf(first,duplicate), duplicate.itemId)
         assertEquals(1, player.transport.value.index)
         player.queue(listOf(duplicate,first), duplicate.itemId)
@@ -33,7 +40,7 @@ class PlayerViewModelTest {
     }
 
     @Test fun ticksOnlyChangeTheVisibleClock() {
-        val player = PlayerViewModel()
+        val player = PlayerViewModel(ResolveResumePoint { null })
         player.queue(listOf(first),first.itemId)
         player.playback(true,false)
         val ui = player.state.value
@@ -47,7 +54,7 @@ class PlayerViewModelTest {
     }
 
     @Test fun preferencesAndLibraryUpdatesPreserveEachOther() {
-        val player = PlayerViewModel()
+        val player = PlayerViewModel(ResolveResumePoint { null })
         player.library { it.copy(favorites=setOf("17"),browser=BrowserLocation(true,"/A")) }
         player.update { it.copy(prefs=it.prefs.copy(ruby=false)) }
         player.library { it.copy(loading=false,error="") }
@@ -66,7 +73,7 @@ class PlayerViewModelTest {
     }
 
     @Test fun activityRecreationKeepsExistingNavigationAndPopStopsAtRoot() {
-        val player = PlayerViewModel()
+        val player = PlayerViewModel(ResolveResumePoint { null })
         val root = PlayerNavigation.start(false,false,false)
         player.restoreNavigation(root)
         player.go(Destination(Page.Works))
@@ -84,9 +91,19 @@ class PlayerViewModelTest {
         val sheet = nav.push(Destination(Page.Track))
         assertEquals(nav.current,sheet.base)
         val search = sheet.push(Destination(Page.LyricSearch,"17"))
+        assertEquals(Page.Track, search.beforeBase)
         assertEquals(sheet,search.pop())
         assertEquals(nav,search.lyrics())
         assertEquals(sheet,sheet.push(Destination(Page.Track)))
+    }
+
+    @Test fun searchOpenedFromLyricsKeepsItsBackTargetEvenWithASheetOnTop() {
+        val player = PlayerNavigation.start(external = true, folder = false, restore = false)
+        assertNull(player.beforeBase)
+        val search = player.push(Destination(Page.LyricSearch, "17"))
+        assertEquals(Page.Player, search.beforeBase)
+        assertEquals(Page.Player, search.push(Destination(Page.Display)).beforeBase)
+        assertEquals(player, search.pop())
     }
 
     @Test fun typedTrackStillMatchesLegacyBackupIdentity() {
@@ -133,4 +150,16 @@ class PlayerViewModelTest {
         assertEquals(.42,stored.getDouble("rubyScale"),.0001)
         assertFalse(stored.getBoolean("depth"))
     }
+    @Test fun playerAndWorkReuseTheirOriginalDestinations() {
+        val home = PlayerNavigation.start(false, false, false)
+        val work = Destination(Page.Work, "one")
+        val player = Destination(Page.Player)
+        val detail = home.push(work)
+        val playing = detail.push(player)
+        assertEquals(detail, playing.push(work))
+        assertEquals(home, playing.push(work).pop())
+        assertEquals(playing, playing.push(Destination(Page.Work, "two")).push(player))
+        assertEquals(playing, playing.push(Destination(Page.LyricSearch, "7")).lyrics())
+    }
+
 }

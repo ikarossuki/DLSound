@@ -11,21 +11,21 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
-import com.github.anrimian.musicplayer.ui.learning.DialogueSearch
+import com.github.anrimian.musicplayer.core.subtitles.DialogueSearch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-@Composable internal fun NativePlayerScreen.DialogueSearchPage(owner: String) {
-    Header("查找台词", "返回本曲字幕")
+@Composable internal fun NativePlayerScreen.DialogueSearchPage(owner: String, previous: Page?) {
+    Header("查找台词", if (previous == Page.Track) "返回本曲字幕" else "返回歌词")
     val document = learning.document
     if (owner != current?.id || document == null || !host.ownsSubtitle(owner)) {
-        Block("当前音轨或字幕已变化，请返回本曲字幕重新查找。")
+        Block("当前音轨或字幕已变化，请返回重新查找。")
         return
     }
 
     var query by rememberSaveable { mutableStateOf("") }
     Field(query, { query = it }, "搜索日文或中文台词",
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), focus = true)
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp), focus = true)
 
     val index = remember(document) { mutableStateOf<DialogueSearch?>(null) }
     LaunchedEffect(document) {
@@ -48,7 +48,7 @@ import kotlinx.coroutines.withContext
     val scrolling = rememberLazyListState()
     val keyboard = LocalSoftwareKeyboardController.current
     LaunchedEffect(query) { scrolling.scrollToItem(0) }
-    LazyColumn(state = scrolling, contentPadding = PaddingValues(horizontal = 16.dp)) {
+    LazyColumn(state = scrolling, contentPadding = PaddingValues(horizontal = 20.dp)) {
         items(hits.orEmpty()) { hit ->
             ListRow(NativeRow(hit.text, hit.context, meta = clock(hit.cue.startMs), profile = true, titleLines = 3) {
                 if (host.seekDialogue(owner,document,hit.cue.id)) {

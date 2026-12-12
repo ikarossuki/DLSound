@@ -1,20 +1,31 @@
 package com.github.anrimian.musicplayer.ui.v12
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.github.anrimian.musicplayer.core.library.AudioTrack
+import com.github.anrimian.musicplayer.core.library.Bookshelf
+import com.github.anrimian.musicplayer.core.library.BrowserLocation
+import com.github.anrimian.musicplayer.core.library.LibraryCatalog
+import com.github.anrimian.musicplayer.core.library.PlayerPlaylist
+import com.github.anrimian.musicplayer.core.library.ResolveResumePoint
+import com.github.anrimian.musicplayer.core.library.StudyLibrary
+import com.github.anrimian.musicplayer.core.library.VoiceRoots
+import com.github.anrimian.musicplayer.core.library.WorkPosition
+import com.github.anrimian.musicplayer.data.listening.BackupMatches
+import com.github.anrimian.musicplayer.data.listening.RestoreSession
 import com.github.anrimian.musicplayer.domain.interactors.player.PlayerInteractor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 
-internal data class NativeAudio(
-    val id: String, val title: String, val artist: String, val duration: Long,
-    val album: String = "", val fileName: String = "", val comment: String = "",
-    val folder: String = "local", val folderName: String = "本地音乐", val albumId: String = "",
-    val albumArtist: String = "", val discNumber: Int = 1, val trackNumber: Int = Int.MAX_VALUE,
-    val size: Long = 0, val coverRevision: Long = 0, val parentDocument: String = "",
-    val voiceWork: String = "", val folderCover: String = "", val workCover: String = ""
-)
-internal data class NativeQueueEntry(val itemId: String, val audio: NativeAudio)
+internal data class NativeQueueEntry(val itemId: String, val audio: AudioTrack)
 internal data class TransportState(
     val entries: List<NativeQueueEntry> = emptyList(), val index: Int = -1,
     val playing: Boolean = false, val preparing: Boolean = false
@@ -24,8 +35,6 @@ internal data class TransportState(
     val duration get() = current?.duration ?: 0L
 }
 
-internal data class BrowserLocation(val tree: Boolean = false, val path: String = "")
-internal data class PlayerPlaylist(val id: String, val name: String, val trackIds: List<String>, val entryIds: List<String>)
 internal enum class SleepMode { Off, Timer, End }
 internal data class SleepSetting(val mode: SleepMode = SleepMode.Off, val minutes: Long = 0)
 internal data class Environment(
@@ -34,7 +43,7 @@ internal data class Environment(
     val appVersion: String = "", val buildCode: Int = 0, val buildKind: String = ""
 )
 internal data class LibraryState(
-    val catalog: NativeCatalog = NativeCatalog(emptyList()), val loading: Boolean = true,
+    val catalog: LibraryCatalog = LibraryCatalog(emptyList()), val loading: Boolean = true,
     val error: String = "", val playlists: List<PlayerPlaylist> = emptyList(), val favorites: Set<String> = emptySet(),
     val browser: BrowserLocation = BrowserLocation(), val roots: VoiceRoots = VoiceRoots(), val artworkRevision: Int = 0
 )
@@ -45,7 +54,7 @@ internal data class PlayerUiState(
     val sleep: SleepSetting = SleepSetting(), val range: PlayerInteractor.ListeningRange? = null,
     val audioFailed: Boolean = false, val restore: BackupMatches? = null, val study: StudyLibrary = StudyLibrary()
 )
-internal class PlayerViewModel : ViewModel() {
+internal class PlayerViewModel(private val resume: ResolveResumePoint) : ViewModel() {
     private val pages = MutableStateFlow(PlayerNavigation.start(false,false,false))
     val navigation = pages.asStateFlow()
     private var initialized = false
@@ -67,6 +76,23 @@ internal class PlayerViewModel : ViewModel() {
     internal var restoreSession: RestoreSession? = null
     private val mutable = MutableStateFlow(PlayerUiState())
     val state = mutable.asStateFlow()
+    // Library I/O, metadata edits and playback ticks have different lifetimes.
+    // Build the index off the main thread and never rebuild it for a clock tick.
+    val shelf by lazy {
+        state.map { it.library.catalog to it.study.works }
+            .distinctUntilChanged()
+            .mapLatest { (catalog, works) ->
+                withContext(Dispatchers.Default) { Bookshelf.build(catalog, works) }
+            }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), Bookshelf.Empty)
+    }
+
+    suspend fun workPosition(ids: List<Long>): WorkPosition? {
+        val active = transport.value.takeIf { it.playing }?.current?.let { WorkPosition(it.id, position.value) }
+        val aliases = state.value.library.catalog.aliases
+        return withContext(Dispatchers.Default) { resume(ids, aliases, active) }
+    }
+
     private val playback = MutableStateFlow(TransportState())
     val transport = playback.asStateFlow()
     private val clock = MutableStateFlow(0L)
@@ -82,9 +108,3 @@ internal class PlayerViewModel : ViewModel() {
     fun playback(playing: Boolean, preparing: Boolean) = playback.update { it.copy(playing = playing, preparing = preparing) }
     fun position(ms: Long) { clock.value = ms.coerceAtLeast(0) }
 }
-
-internal data class Work(val key: String, val name: String, val actor: String = "", val circle: String = "", val version: String = "", val origin: String? = null)
-internal data class Bookmark(val key: String, val source: String, val title: String, val name: String, val start: Long, val end: Long?, val created: Long)
-internal data class StudyLibrary(val works: List<Work> = emptyList(), val bookmarks: List<Bookmark> = emptyList())
-internal data class WorkPosition(val id: String, val ms: Long)
-internal data class UpdateResult(val available: Boolean, val message: String)

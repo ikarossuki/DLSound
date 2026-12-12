@@ -169,6 +169,61 @@ class PlayerInteractorTest {
     }
 
     @Test
+    fun `a delayed pause checkpoint refreshes the session but normal clock ticks do not`() {
+        val read = SingleSubject.create<Long>()
+        whenever(musicPlayerController.getTrackPosition()).thenReturn(read)
+        playerInteractor.prepareToPlay(testSource, 0)
+        playerInteractor.play()
+        val changes = playerInteractor.getTrackPositionChangeObservable().test()
+        positionSubject.onNext(1000)
+        positionSubject.onNext(2000)
+        playerInteractor.pause()
+        changes.assertNoValues()
+        read.onSuccess(2430)
+        changes.assertValues(2430)
+        positionSubscriber.assertValues(0, 1000, 2000, 2430)
+    }
+
+    @Test
+    fun `changing source drops the pending pause checkpoint`() {
+        val read = SingleSubject.create<Long>()
+        whenever(musicPlayerController.getTrackPosition()).thenReturn(read)
+        playerInteractor.prepareToPlay(testSource, 0)
+        playerInteractor.play()
+        playerInteractor.pause()
+        playerInteractor.prepareToPlay(mock(), 510)
+        read.onSuccess(2500)
+        positionSubscriber.assertValues(0, 510)
+        org.junit.jupiter.api.Assertions.assertFalse(read.hasObservers())
+    }
+
+    @Test
+    fun `foreground pause publishes the decoder position even when the display missed ticks`() {
+        whenever(musicPlayerController.getTrackPosition()).thenReturn(Single.just(10111L))
+        playerInteractor.onAppVisibilityChanged(true)
+        playerInteractor.prepareToPlay(testSource, 0)
+        playerInteractor.play()
+        positionSubject.onNext(8682)
+        playerInteractor.pause()
+        positionSubscriber.assertValues(0, 8682, 10111)
+        org.junit.jupiter.api.Assertions.assertFalse(positionSubject.hasObservers())
+    }
+
+    @Test
+    fun `foreground seek after pause wins over a delayed position read`() {
+        val pending = SingleSubject.create<Long>()
+        whenever(musicPlayerController.getTrackPosition()).thenReturn(pending)
+        playerInteractor.onAppVisibilityChanged(true)
+        playerInteractor.prepareToPlay(testSource, 0)
+        playerInteractor.play()
+        playerInteractor.pause()
+        playerInteractor.onSeekFinished(6750)
+        pending.onSuccess(5000)
+        positionSubscriber.assertValues(0, 6750)
+        org.junit.jupiter.api.Assertions.assertFalse(pending.hasObservers())
+    }
+
+    @Test
     fun `a paused seek supersedes an outstanding decoder read`() {
         val read = SingleSubject.create<Long>()
         whenever(musicPlayerController.getTrackPosition()).thenReturn(read)
@@ -225,8 +280,10 @@ class PlayerInteractorTest {
     @Test
     fun `saved clip pauses at B after its final pass`() {
         playerInteractor.prepareToPlay(testSource, 0)
+        val changes = playerInteractor.getTrackPositionChangeObservable().test()
         playerInteractor.listenFrom(150, 500, 1, pauseAtEnd = true)
         positionSubject.onNext(507)
+        changes.assertValues(150, 500)
         playerStateSubscriber.assertValueAt(playerStateSubscriber.values().size - 1, PlayerState.PAUSE)
         verify(musicPlayerController).seekTo(500)
     }

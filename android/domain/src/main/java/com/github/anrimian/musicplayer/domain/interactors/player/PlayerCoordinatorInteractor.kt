@@ -43,16 +43,18 @@ class PlayerCoordinatorInteractor(
         if (isPlayerTypeActive(type)) playerInteractor.clearSentencePractice()
     }
 
-    fun changeListeningRange(type: PlayerType, matches: (CompositionSource) -> Boolean,
-                             start: Long?, end: Long?, passes: Int, pauseAtEnd: Boolean,
-                             sentences: List<LongRange>? = null) {
+    fun changeListeningRange(type: PlayerType, key: String, request: PracticeRequest) {
         synchronized(stateLock) {
-            val source = preparedSourcesMap[type]?.source
-            require(source != null && matches(source)) { "音轨已变化，请重新选择" }
+            // A file can advance while the screen is calculating sentence timings.
+            require(preparedSourcesMap[type]?.source?.playbackKey == key) { "音轨已变化，请重新选择" }
             applyPlayerType(type)
-            if (sentences != null) playerInteractor.listenToSentences(sentences, passes)
-            else if (start == null) playerInteractor.clearListeningRange()
-            else playerInteractor.listenFrom(start, end, passes, pauseAtEnd)
+            when (request) {
+                PracticeRequest.Stop -> playerInteractor.clearListeningRange()
+                is PracticeRequest.Clip -> playerInteractor.listenFrom(
+                    request.start, request.end, request.passes, request.pauseAtEnd
+                )
+                is PracticeRequest.Sentences -> playerInteractor.listenToSentences(request.bounds, request.passes)
+            }
         }
     }
 

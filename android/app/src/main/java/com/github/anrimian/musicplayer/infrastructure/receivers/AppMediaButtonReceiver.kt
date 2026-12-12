@@ -9,7 +9,7 @@ import com.github.anrimian.musicplayer.data.utils.Permissions
 import com.github.anrimian.musicplayer.di.Components
 import com.github.anrimian.musicplayer.ui.common.AppAndroidUtils
 import com.github.anrimian.musicplayer.ui.utils.getParcelable
-import com.github.anrimian.musicplayer.ui.learning.LearningStore
+import com.github.anrimian.musicplayer.data.listening.LearningStore
 
 class AppMediaButtonReceiver: MediaButtonReceiver() {
 

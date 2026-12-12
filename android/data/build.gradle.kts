@@ -62,6 +62,8 @@ dependencies {
     implementation(project(":shared:domain"))
     implementation(project(":shared:data"))
 
+    implementation(project(":core:library"))
+    implementation(project(":core:subtitles"))
     implementation(project(":domain"))
 
     implementation(libs.kotlinStdLib)
@@ -70,6 +72,7 @@ dependencies {
     implementation(libs.documentFile)
     implementation(libs.rxJava)
     implementation(libs.coroutinesCore)
+    implementation(libs.coroutinesRx)
     modernImplementation(libs.exoPlayerCore)
     legacyImplementation(libsLegacy.exoPlayerCore)
 

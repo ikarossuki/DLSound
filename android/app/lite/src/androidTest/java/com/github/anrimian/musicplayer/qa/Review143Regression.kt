@@ -11,20 +11,20 @@ import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.room.Room
+import com.github.anrimian.musicplayer.core.library.canonicalTrackSource
 import com.github.anrimian.musicplayer.data.database.LibraryDatabase
 import com.github.anrimian.musicplayer.data.database.dao.play_queue.PlayQueueDaoWrapper
 import com.github.anrimian.musicplayer.data.database.entities.play_queue.PlayQueueEntity
+import com.github.anrimian.musicplayer.data.listening.LearningFile
+import com.github.anrimian.musicplayer.data.listening.LearningStore
+import com.github.anrimian.musicplayer.data.listening.LegacyUiPreferences
+import com.github.anrimian.musicplayer.data.listening.StudyRecords
 import com.github.anrimian.musicplayer.domain.models.composition.InitialSource
 import com.github.anrimian.musicplayer.domain.models.composition.LocalFileStatus
-import com.github.anrimian.musicplayer.ui.learning.LearningFile
-import com.github.anrimian.musicplayer.ui.learning.LearningStore
-import com.github.anrimian.musicplayer.ui.v12.LegacyUiPreferences
-import com.github.anrimian.musicplayer.ui.v12.StudyRecords
-import com.github.anrimian.musicplayer.ui.v12.canonicalTrackSource
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import org.json.JSONArray
+import org.json.JSONObject
 
 object Review143Regression {
     @JvmStatic fun run(test: Instrumentation): String {

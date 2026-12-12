@@ -1,19 +1,42 @@
 package com.github.anrimian.musicplayer.ui.learning
 
-import android.app.Application
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
-import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModel
 import com.github.anrimian.musicplayer.R
+import com.github.anrimian.musicplayer.core.subtitles.CueKind
+import com.github.anrimian.musicplayer.core.subtitles.ReadingEngine
+import com.github.anrimian.musicplayer.core.subtitles.ReadingPiece
+import com.github.anrimian.musicplayer.core.subtitles.ReadingSpan
+import com.github.anrimian.musicplayer.core.subtitles.RenderedCue
+import com.github.anrimian.musicplayer.core.subtitles.SubtitleCue
+import com.github.anrimian.musicplayer.core.subtitles.SubtitleDocument
+import com.github.anrimian.musicplayer.core.subtitles.SubtitleFiles
+import com.github.anrimian.musicplayer.core.subtitles.SubtitleFormatException
+import com.github.anrimian.musicplayer.core.subtitles.SubtitleMode
+import com.github.anrimian.musicplayer.core.subtitles.SubtitlePair
+import com.github.anrimian.musicplayer.core.subtitles.WrittenPiece
+import com.github.anrimian.musicplayer.core.subtitles.containsKanji
+import com.github.anrimian.musicplayer.core.subtitles.hasJapaneseKana
+import com.github.anrimian.musicplayer.core.subtitles.textFingerprint
+import com.github.anrimian.musicplayer.core.subtitles.validReading
+import com.github.anrimian.musicplayer.data.listening.LearningFile
+import com.github.anrimian.musicplayer.data.listening.LearningProgressRecorder
+import com.github.anrimian.musicplayer.data.listening.LearningStore
+import com.github.anrimian.musicplayer.data.listening.SafLearningFiles
 import com.github.anrimian.musicplayer.data.models.composition.source.ExternalCompositionSource
 import com.github.anrimian.musicplayer.data.models.folders.UriFileReference
-import com.github.anrimian.musicplayer.di.Components
+import com.github.anrimian.musicplayer.domain.interactors.player.ExternalPlayerInteractor
+import com.github.anrimian.musicplayer.domain.interactors.player.LibraryPlayerInteractor
 import com.github.anrimian.musicplayer.domain.models.player.PlayerState
 import io.reactivex.rxjava3.android.schedulers.AndroidSchedulers
 import io.reactivex.rxjava3.core.Observable
 import io.reactivex.rxjava3.disposables.CompositeDisposable
 import io.reactivex.rxjava3.schedulers.Schedulers
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
@@ -21,9 +44,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.rx3.asFlow
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicInteger
 
 internal data class LearningState(
     val folder: String? = null,
@@ -52,11 +72,16 @@ internal data class LearningState(
     val noticeSequence: Int = 0,
 )
 
-internal class LearningViewModel(application: Application, private val libraryMode: Boolean = false, private val incoming: Boolean = false, private val folderSession: Boolean = false) : AndroidViewModel(application) {
-    private val context = application.applicationContext
-    private val store = LearningStore(context)
-    private val files = SafLearningFiles(context)
-    private val player = Components.getAppComponent().learningPlayerInteractor()
+internal class LearningViewModel(
+    private val store: LearningStore,
+    private val files: SafLearningFiles,
+    private val subtitleSource: (Long, String) -> Pair<LearningFile, String?>,
+    private val player: ExternalPlayerInteractor,
+    private val libraryPlayer: LibraryPlayerInteractor,
+    private val libraryMode: Boolean,
+    private val incoming: Boolean,
+    private val folderSession: Boolean,
+) : ViewModel() {
     private val subscriptions = CompositeDisposable()
     private val worker = Executors.newSingleThreadExecutor { task -> Thread(task, "himitsu-subtitles") }
     private val main = Handler(Looper.getMainLooper())
@@ -76,7 +101,6 @@ internal class LearningViewModel(application: Application, private val libraryMo
     private val mutable = MutableStateFlow(LearningState(mode = store.mode, furigana = store.furigana, fontSize = store.fontSize))
     val state = mutable.asStateFlow()
 
-    private val libraryPlayer = Components.getAppComponent().libraryPlayerInteractor()
     // Subscribing only while a screen is visible keeps clock ticks out of subtitle and folder state.
     val playbackPositions: Observable<Long> get() = if (libraryMode) libraryPlayer.getTrackPositionObservable()
         else player.getTrackPositionObservable().observeOn(AndroidSchedulers.mainThread()).filter {
@@ -97,7 +121,6 @@ internal class LearningViewModel(application: Application, private val libraryMo
     private fun restoreLearningPlayer() {
         val lastUri = store.trackUri.takeUnless { incoming || folderSession }
         if (lastUri != null) mutable.update { it.copy(track = LearningFile(lastUri, store.trackName, false, audio = true), position = store.position(lastUri)) }
-        LearningProgressRecorder.start(context, player)
         player.setExternalPlayerKeepInBackground(true)
         subscriptions.add(player.getCurrentSourceObservable().observeOn(AndroidSchedulers.mainThread()).subscribe({ value ->
             val source = value.value as? ExternalCompositionSource
@@ -168,21 +191,7 @@ internal class LearningViewModel(application: Application, private val libraryMo
 
     private fun loadLibraryTrack(id: Long, title: String) {
         worker.execute {
-            val result = runCatching {
-                val component = Components.getAppComponent()
-                val source = component.storageSourceRepository().getStorageSource(id).blockingGet()
-                    ?: error("file_unavailable")
-                val uri = component.contentSourceHelper().identityUri(source).toString()
-                val voice = component.compositionsDao().voiceDocument(id)
-                if (voice != null) {
-                    val parent = Uri.parse(voice.parentUri)
-                    return@runCatching Pair(LearningFile(uri,voice.path.substringAfterLast('/'),false,
-                        voice.size,voice.modified,true,parent),voice.parentUri)
-                }
-                val file = runCatching { component.contentSourceHelper().getAsFile(source) }.getOrNull()
-                val folder = file?.let { files.readableParent(it) }
-                Pair(LearningFile(uri, file?.name ?: title, false, audio = true, parentDocument = file?.let(files::parentDocument)), folder)
-            }
+            val result = runCatching { subtitleSource(id, title) }
             main.post {
                 if (cleared || libraryTrackId != id) return@post
                 result.onSuccess { (track, folder) ->

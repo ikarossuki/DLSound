@@ -4,99 +4,209 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.viewinterop.AndroidView
 import com.github.anrimian.musicplayer.R
-import com.github.anrimian.musicplayer.ui.learning.CueKind
-import com.github.anrimian.musicplayer.ui.learning.RenderedCue
-import com.github.anrimian.musicplayer.ui.learning.SubtitleMode
+import com.github.anrimian.musicplayer.core.library.AudioTrack
+import com.github.anrimian.musicplayer.core.subtitles.CueKind
+import com.github.anrimian.musicplayer.core.subtitles.RenderedCue
+import com.github.anrimian.musicplayer.core.subtitles.SubtitleMode
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 
 @Composable internal fun NativePlayerScreen.Player() {
-    val track=current
-    val tabs=PlayerTab.entries
-    val pager=rememberPagerState(initialPage=tab.ordinal) { tabs.size }
-    val scope=rememberCoroutineScope()
-    LaunchedEffect(tab){ if(pager.currentPage!=tab.ordinal) pager.scrollToPage(tab.ordinal) }
+    val tabs = PlayerTab.entries
+    val pager = rememberPagerState(initialPage = tab.ordinal) { tabs.size }
+    val scope = rememberCoroutineScope()
+    val track = current
+    LaunchedEffect(tab) { if (pager.currentPage != tab.ordinal) pager.scrollToPage(tab.ordinal) }
     LaunchedEffect(pager) {
         snapshotFlow { pager.settledPage }.drop(1).collect { tab = tabs[it] }
     }
-    Row(Modifier.fillMaxWidth().heightIn(min=48.dp).padding(horizontal=8.dp),verticalAlignment=Alignment.CenterVertically){
-        Tool(R.drawable.dls_down,if(folderPlayer) "返回音频文件夹" else if(external) "返回文件管理器" else "收起播放器，返回曲库"){if(!back()) host.finish()}
-        Box(Modifier.weight(1f),contentAlignment=Alignment.Center){Label(track?.title ?: "暂无播放",15,bold=true,lines=1)}
-        Tool(R.drawable.dls_more,"音轨操作"){
-            if(track!=null) { if(external) go(Page.Track) else menu(track.title,listOf("本曲字幕" to {go(Page.Track)},
-                library.favoriteTitle(track) to {host.favorite(track.id)},"加入歌单" to {library.addToPlaylist(track)})) }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        val collapse = when {
+            folderPlayer -> "返回音频文件夹"
+            external -> "返回文件管理器"
+            else -> "收起播放器，返回上一页"
         }
-    }
-    Row(Modifier.fillMaxWidth().heightIn(min=48.dp).padding(horizontal=8.dp),verticalAlignment=Alignment.CenterVertically){
-        Row(Modifier.weight(1f),verticalAlignment=Alignment.CenterVertically){
-            Box(Modifier.weight(1f).height(44.dp).semantics {contentDescription="调整播放速度"}.clickable { settings.speed() },contentAlignment=Alignment.Center){Label(settings.speedLabel(),13,muted,lines=1)}
-            if(!external) Tool(R.drawable.dls_clock,"睡眠定时",Modifier.weight(1f)){settings.sleep()} else Spacer(Modifier.weight(1f))
-        }
-        tabs.forEach { target -> Box(Modifier.size(48.dp)
-            .semantics { selected=target==tab }.clickable { scope.launch { pager.scrollToPage(target.ordinal) } },contentAlignment=Alignment.Center) {
-            Text(target.title,fontSize=13.sp,color=if(target==tab) green else muted,
-                textDecoration=if(target==tab) androidx.compose.ui.text.style.TextDecoration.Underline else null)
-        } }
-        Row(Modifier.weight(1f),verticalAlignment=Alignment.CenterVertically){
-            if(tab==PlayerTab.Lyrics) {
-                Box(Modifier.weight(1f).height(44.dp).semantics {contentDescription="字幕语言："+settings.languageName()}.clickable {
-                    val choices=listOf(SubtitleMode.JAPANESE,SubtitleMode.CHINESE,SubtitleMode.BILINGUAL);host.language(choices[(choices.indexOf(prefs.language)+1)%3])
-                },contentAlignment=Alignment.Center){Label(when(prefs.language){SubtitleMode.CHINESE->"中";SubtitleMode.BILINGUAL->"双";else->"日"},12,green,modifier=Modifier.background(green.copy(alpha=.08f),RoundedCornerShape(7.dp)).padding(6.dp))}
-                Tool(R.drawable.dls_sliders,"字幕显示",Modifier.weight(1f)){go(Page.Display)}
+        Tool(R.drawable.dls_down, collapse) { if (!back()) host.finish() }
+        Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+            Segments(tabs.map { it.title }, tab.ordinal, Modifier.widthIn(max = 260.dp).fillMaxWidth()) {
+                scope.launch {
+                    if (state.environment.reducedMotion) pager.scrollToPage(it) else pager.animateScrollToPage(it)
+                }
             }
         }
-    }
-    Column(Modifier.fillMaxSize()){
-        HorizontalPager(pager,Modifier.weight(1f).fillMaxWidth()) { i->
-            when(tabs[i]){
-                PlayerTab.Lyrics->LyricsPage()
-                PlayerTab.Cover->Column(Modifier.fillMaxSize().padding(horizontal=24.dp,vertical=10.dp),verticalArrangement=Arrangement.Center,horizontalAlignment=Alignment.CenterHorizontally){
-                    val cfg=LocalConfiguration.current
-                    Cover(track,850,Modifier.size(minOf(300,cfg.screenWidthDp-60,(cfg.screenHeightDp*.38f).toInt()).coerceAtLeast(60).dp))
-                    Label(track?.title ?: "还没有播放音轨",20,bold=true,modifier=Modifier.padding(top=24.dp,bottom=6.dp),lines=2)
-                    Label(track?.artist.orEmpty(),13,muted)
-                }
-                PlayerTab.Info->Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)){
-                    Row(verticalAlignment=Alignment.CenterVertically){Cover(track,192,Modifier.size(64.dp));Column(Modifier.padding(start=14.dp)){
-                        Label(track?.title ?: "暂无音轨",17,bold=true);Label(track?.artist.orEmpty(),12,muted)
-                    }}
-                    Label(track?.comment.orEmpty().ifEmpty{"本地音频"},14,modifier=Modifier.padding(vertical=20.dp))
-                    for((name,value) in listOf("专辑" to track?.album,"时长" to clock(transport.duration),"来源" to track?.fileName,
-                        "字幕" to learning.subtitleName.ifEmpty {host.getString(learning.subtitleStatus)})){
-                        Row(Modifier.heightIn(min=42.dp),verticalAlignment=Alignment.CenterVertically){Label(name,12,muted,modifier=Modifier.width(56.dp));Label(value.orEmpty().ifEmpty{"—"},12)}
-                        HorizontalDivider(color=line)
+        Tool(R.drawable.dls_more, "音轨操作", enabled = track != null) {
+            if (track != null) {
+                if (external) go(Page.Track)
+                else menu(track.title, buildList {
+                    add(SheetAction("本曲字幕", R.drawable.dls_book) { go(Page.Track) })
+                    if (tab != PlayerTab.Cover) add(library.favoriteAction(track))
+                    add(SheetAction("加入歌单", R.drawable.ic_playlist_plus) { library.addToPlaylist(track) })
+                    edition(track)?.let { plan ->
+                        add(SheetAction("查看作品", R.drawable.dls_library) { go(Page.Work, plan.entry.work.key) })
                     }
+                })
+            }
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val split = maxWidth >= 590.dp && maxHeight < 470.dp
+        val pages: @Composable (Modifier) -> Unit = { modifier ->
+            HorizontalPager(pager, modifier) { index ->
+                when (tabs[index]) {
+                    PlayerTab.Lyrics -> LyricsPage()
+                    PlayerTab.Cover -> CoverPage(track)
+                    PlayerTab.Info -> InfoPage(track)
                 }
             }
         }
-        Column(Modifier.fillMaxWidth().padding(horizontal=22.dp)){
-            SeekTime("播放进度",false)
-            Row(Modifier.fillMaxWidth().heightIn(min=74.dp),horizontalArrangement=if(external) Arrangement.Center else Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically) {
-                if(!external) Tool(if(prefs.shuffle) R.drawable.dls_shuffle else R.drawable.dls_repeat,settings.orderName()){settings.order()}
-                if(!external || folderPlayer) Tool(R.drawable.dls_previous,"上一首",enabled=track!=null && (!folderPlayer || host.canSkip(-1))){host.skipTrack(true)}
-                if(external && folderPlayer) Spacer(Modifier.width(30.dp))
-                val playing=transport.playing
-                Box(Modifier.size(56.dp).clip(RoundedCornerShape(50)).background(green)
-                    .semantics {contentDescription=if(playing) "暂停" else "播放"}.clickable(enabled=track!=null){host.togglePlayback()},contentAlignment=Alignment.Center){
-                    Glyph(if(playing) R.drawable.dls_pause else R.drawable.dls_play_solid,26,Color.White)
-                }
-                if(external && folderPlayer) Spacer(Modifier.width(30.dp))
-                if(!external || folderPlayer) Tool(R.drawable.dls_next,"下一首",enabled=track!=null && (!folderPlayer || host.canSkip(1))){host.skipTrack(false)}
-                if(!external) Tool(R.drawable.dls_queue,"打开播放队列"){go(Page.Queue)}
+        if (split) {
+            Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
+                pages(Modifier.weight(1f).fillMaxHeight())
+                Box(Modifier.weight(1f).verticalScroll(rememberScrollState())) { PlaybackControls() }
             }
+        } else {
+            Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
+                pages(Modifier.weight(1f).fillMaxWidth())
+                PlaybackControls()
+            }
+        }
+    }
+}
+
+@Composable private fun NativePlayerScreen.CoverPage(track: AudioTrack?) {
+    val plan = track?.let(::edition)
+    val name = plan?.entry?.work?.name ?: track?.title ?: "还没有播放音轨"
+    val detail = if (plan != null) listOf(plan.track.title, plan.edition, plan.entry.credits)
+        .filter(String::isNotBlank).joinToString(" · ") else track?.let(::subtitle).orEmpty()
+    BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal = 26.dp), contentAlignment = Alignment.Center) {
+        val compact = maxHeight < 300.dp
+        val coverWidth = minOf(maxWidth, 450.dp, (maxHeight - if (compact) 78.dp else 122.dp)
+            .coerceAtLeast(60.dp) * if (plan == null) 1f else 1.22f)
+        val pixels = with(LocalDensity.current) { coverWidth.roundToPx().coerceIn(1, 1440) }
+        Column(Modifier.widthIn(max = 450.dp).fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            Cover(track, pixels, Modifier.width(coverWidth).aspectRatio(if (plan == null) 1f else 1.22f), radius = 22.dp)
+            Spacer(Modifier.height(if (compact) 12.dp else 24.dp))
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Label(name, if (compact) 19 else 23, bold = true, lines = if (compact) 1 else 2)
+                    if (detail.isNotBlank()) Label(detail, 14, color = muted,
+                        modifier = Modifier.padding(top = 5.dp), lines = 1)
+                }
+                if (!external && track != null) {
+                    val liked = library.isFavorite(track)
+                    Tool(if (liked) R.drawable.dls_heart_filled else R.drawable.dls_heart,
+                        library.favoriteTitle(track), color = if (liked) green else muted) { host.favorite(track.id) }
+                }
+            }
+        }
+    }
+}
+
+@Composable private fun NativePlayerScreen.InfoPage(track: AudioTrack?) {
+    if (track == null) {
+        Block("还没有播放音轨")
+        return
+    }
+    val plan = edition(track)
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(22.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Cover(track, 240, Modifier.size(74.dp), radius = 15.dp)
+            Column(Modifier.weight(1f).padding(start = 16.dp)) {
+                Label(track.title, 20, bold = true)
+                Label(subtitle(track), 14, color = muted, modifier = Modifier.padding(top = 4.dp))
+            }
+        }
+        if (track.comment.isNotBlank()) Label(track.comment, 15, modifier = Modifier.padding(top = 16.dp))
+        Spacer(Modifier.height(18.dp))
+        val fields = listOf(
+            "声优" to plan?.entry?.work?.actor, "社团" to plan?.entry?.work?.circle, "编号" to plan?.entry?.number,
+            "专辑" to track.album.takeUnless { it == "未知专辑" }, "时长" to clock(transport.duration),
+            "文件" to track.fileName, "字幕" to learning.subtitleName.ifEmpty { host.getString(learning.subtitleStatus) }
+        )
+        fields.forEach { (title, value) ->
+            if (!value.isNullOrBlank()) Row(Modifier.fillMaxWidth().padding(vertical = 9.dp)) {
+                Label(title, 14, color = muted, modifier = Modifier.width(64.dp))
+                Label(value, 14, modifier = Modifier.weight(1f))
+            }
+        }
+        if (plan != null && !external) {
+            Spacer(Modifier.height(14.dp))
+            Control("查看作品", Modifier.fillMaxWidth(), icon = R.drawable.dls_library) { go(Page.Work, plan.entry.work.key) }
+        }
+    }
+}
+
+@Composable private fun NativePlayerScreen.PlaybackControls() {
+    val track = current
+    val playing = transport.playing
+    val setting = state.sleep
+    val timer = when (setting.mode) {
+        SleepMode.Timer -> "${setting.minutes} 分钟"
+        SleepMode.End -> "本首结束"
+        SleepMode.Off -> "定时"
+    }
+    Column(Modifier.widthIn(max = 520.dp).fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+        Column(Modifier.padding(horizontal = 9.dp)) { SeekTime("播放进度", false) }
+        Row(Modifier.fillMaxWidth().heightIn(min = 80.dp),
+            horizontalArrangement = if (external) Arrangement.Center else Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically) {
+            if (!external) Tool(if (prefs.shuffle) R.drawable.dls_shuffle else R.drawable.dls_repeat, settings.orderName(),
+                color = if (prefs.shuffle || prefs.repeat == PlaybackRepeat.One) green else muted) { settings.order() }
+            if (!external || folderPlayer) Tool(R.drawable.dls_previous, "上一首",
+                enabled = track != null && (!folderPlayer || host.canSkip(-1))) { host.skipTrack(true) }
+            if (folderPlayer) Spacer(Modifier.width(24.dp))
+            Box(Modifier.size(64.dp).clip(CircleShape).background(green)
+                .semantics { contentDescription = if (playing) "暂停" else "播放" }
+                .clickable(enabled = track != null, role = Role.Button) { host.togglePlayback() },
+                contentAlignment = Alignment.Center) {
+                Glyph(if (playing) R.drawable.dls_pause else R.drawable.dls_play_solid, 29, onAccent)
+            }
+            if (folderPlayer) Spacer(Modifier.width(24.dp))
+            if (!external || folderPlayer) Tool(R.drawable.dls_next, "下一首",
+                enabled = track != null && (!folderPlayer || host.canSkip(1))) { host.skipTrack(false) }
+            if (!external) Tool(R.drawable.dls_queue, "打开播放队列", color = muted) { go(Page.Queue) }
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Action(settings.speedLabel(), "调整播放速度", 1f, checked = prefs.speed != 1f) { settings.speed() }
+            Action(if (state.range != null) "复听中 · 管理" else "复听与书签", "复听与书签",
+                1.65f, R.drawable.dls_book, state.range != null, track != null) { go(Page.Practice) }
+            if (!external) Action(timer, "睡眠定时", 1f, R.drawable.dls_clock, setting.mode != SleepMode.Off) { settings.sleep() }
+        }
+    }
+}
+
+@Composable private fun RowScope.Action(
+    label: String, description: String, weight: Float, icon: Int? = null,
+    checked: Boolean = false, enabled: Boolean = true, onClick: () -> Unit
+) {
+    val tint = if (checked) green else muted
+    BoxWithConstraints(Modifier.weight(weight).clip(RoundedCornerShape(14.dp))
+        .semantics { contentDescription = description }
+        .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+        .heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
+        val width = maxWidth.value
+        val scale = LocalDensity.current.fontScale
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (icon != null && width > (label.length * 13 * scale + 25)) {
+                Glyph(icon, 17, tint)
+                Spacer(Modifier.width(6.dp))
+            }
+            Label(label, 13, color = tint, bold = checked, lines = 1)
         }
     }
 }
@@ -106,7 +216,7 @@ import kotlinx.coroutines.launch
     val duration=transport.duration
     var preview by remember(current?.id){mutableStateOf<Long?>(null)}
     val shown=preview ?: ms
-    if(practice) Label("播放位置 · "+clock(shown),13,muted)
+    if(practice) Label("播放位置 · "+clock(shown),13, color = muted)
     val fraction = (shown.toFloat() / duration.coerceAtLeast(1)).coerceIn(0f,1f)
     Box(Modifier.fillMaxWidth().clearAndSetSemantics {
         contentDescription = title
@@ -119,22 +229,32 @@ import kotlinx.coroutines.launch
         Slider(
             value = fraction,
             onValueChange = { preview = (duration * it.toDouble()).toLong() },
-            modifier = Modifier.fillMaxWidth().height(if(practice) 36.dp else 48.dp),
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+            enabled = duration > 0,
             onValueChangeFinished = { preview?.let(host::seekTo); preview=null },
-            thumb = { Spacer(Modifier.size(12.dp).background(green,RoundedCornerShape(50))) },
+            thumb = { Spacer(Modifier.size(14.dp).background(green,RoundedCornerShape(50))) },
             track = { slider ->
-                Box(Modifier.fillMaxWidth().height(3.dp).background(line)) {
+                Box(Modifier.fillMaxWidth().height(4.dp).clip(CircleShape).background(line)) {
                     Spacer(Modifier.fillMaxHeight().fillMaxWidth(slider.value.coerceIn(0f,1f)).background(green))
                 }
             }
         )
     }
-    if(!practice) Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
-        Label(clock(shown),11,muted)
-        Box(Modifier.weight(1f).clickable(enabled=current!=null){go(Page.Practice)}.heightIn(min=28.dp),contentAlignment=Alignment.Center){
-            Label(if(state.range!=null) "复听中 · 管理" else "复听与书签",13,bold=true)
+    if (!practice) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Label(clock(shown), 12, color = muted)
+        Label(clock(duration), 12, color = muted)
+    }
+}
+
+@Composable private fun NativePlayerScreen.LyricTools(enabled: Boolean) {
+    val choices = listOf(SubtitleMode.JAPANESE, SubtitleMode.CHINESE, SubtitleMode.BILINGUAL)
+    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+        Segments(listOf("日", "中", "双"), choices.indexOf(prefs.language),
+            Modifier.weight(1f).widthIn(max = 204.dp)) { host.language(choices[it]) }
+        if (enabled) {
+            Tool(R.drawable.dls_search, "查找台词") { current?.id?.let { go(Page.LyricSearch, it) } }
         }
-        Label(clock(duration),11,muted)
+        Tool(R.drawable.dls_sliders, "字幕显示") { go(Page.Display) }
     }
 }
 
@@ -142,13 +262,13 @@ import kotlinx.coroutines.launch
     val model=learning
     val hasLines=remember(model.rendered){model.rendered.any {it.cue.kind==CueKind.DIALOGUE}}
     Column(Modifier.fillMaxSize()){
+        val owner = current?.id
+        LyricTools(hasLines && owner != null && host.ownsSubtitle(owner))
         if(hasLines && !model.audioFailed && !state.audioFailed){
             val scenes=remember(model.rendered){model.rendered.filter { it.cue.kind==CueKind.SCENE }}
             if(scenes.isNotEmpty()) Scene(scenes)
-            val dark=prefs.theme.dark(state.environment.systemDark)
             val style=LyricStyle(prefs.language.languageCode,prefs.ruby,prefs.font,prefs.rubyScale,prefs.depth,state.environment.reducedMotion,
-                ink.toArgb(),(if(dark) Color(0xffc9cdd0) else Color(0xff3e464b)).toArgb(),green.toArgb(),
-                (if(dark) Color(0xff282d2a) else Color(0xffeef4f0)).toArgb(),paper.toArgb())
+                ink.toArgb(), muted.toArgb(), green.toArgb(), panel.toArgb(), paper.toArgb())
             val offset=state.subtitles
             val duration=transport.duration
             val time=host.uiModel.position.collectAsState()
@@ -184,8 +304,8 @@ import kotlinx.coroutines.launch
 }
 @Composable private fun NativePlayerScreen.Scene(scenes:List<RenderedCue>){
     val ms by host.uiModel.position.collectAsState()
-    val text=scenes.filter { it.cue.activeAt(ms-state.subtitles.offset,transport.duration) }.joinToString(" · "){ row ->
+    val text=scenes.filter { it.cue.activeAt(ms, transport.duration, state.subtitles.offset) }.joinToString(" · "){ row ->
         when(prefs.language){SubtitleMode.CHINESE->row.cue.chinese.orEmpty();SubtitleMode.BILINGUAL->listOfNotNull(row.cue.japaneseText,row.cue.chinese).filter(String::isNotEmpty).joinToString(" / ");else->row.cue.japaneseText}
     }
-    if(text.isNotEmpty()) Box(Modifier.fillMaxWidth(),contentAlignment=Alignment.Center){Label(text,13,muted)}
+    if(text.isNotEmpty()) Box(Modifier.fillMaxWidth(),contentAlignment=Alignment.Center){Label(text,13, color = muted)}
 }

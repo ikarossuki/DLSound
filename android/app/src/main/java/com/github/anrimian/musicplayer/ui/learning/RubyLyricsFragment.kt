@@ -3,11 +3,15 @@ package com.github.anrimian.musicplayer.ui.learning
 import android.os.Bundle
 import android.view.*
 import android.widget.FrameLayout
-import android.widget.Toast
 import androidx.fragment.app.Fragment
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.github.anrimian.musicplayer.core.subtitles.RenderedCue
+import com.github.anrimian.musicplayer.core.subtitles.SubtitleMode
+import com.github.anrimian.musicplayer.core.subtitles.containsKanji
+import com.github.anrimian.musicplayer.core.subtitles.validReading
+import com.github.anrimian.musicplayer.data.listening.LearningStore
 import com.github.anrimian.musicplayer.ui.v12.LyricStyle
 import com.github.anrimian.musicplayer.ui.v12.NativeLyrics
 import com.google.android.material.color.MaterialColors

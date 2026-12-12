@@ -32,6 +32,8 @@ tasks.register<Delete>("clean") {
 }
 
 allprojects {
+    // The two JVM cores use no coroutine APIs in production.
+    val needsCoroutineOptIn = path !in setOf(":core:library", ":core:subtitles")
     tasks.withType<KotlinCompilationTask<*>>().configureEach {
         compilerOptions {
             // HimitsuPlayer: the existing Room/Dagger processors support metadata through 2.3.
@@ -41,9 +43,11 @@ allprojects {
             freeCompilerArgs.addAll(
                 "-Xno-call-assertions",
                 "-Xno-receiver-assertions",
-                "-Xno-param-assertions",
-                "-Xopt-in=kotlinx.coroutines.ExperimentalCoroutinesApi"
+                "-Xno-param-assertions"
             )
+            if (needsCoroutineOptIn) {
+                freeCompilerArgs.add("-Xopt-in=kotlinx.coroutines.ExperimentalCoroutinesApi")
+            }
         }
     }
 }

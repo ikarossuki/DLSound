@@ -15,8 +15,19 @@ internal enum class PlayerTab(val title: String) { Info("简介"), Cover("封面
 internal data class Destination(val page: Page, val key: String = "")
 internal data class PlayerNavigation(val stack: List<Destination>) {
     val current get() = stack.last()
-    val base get() = stack.last { !it.page.sheet }
-    fun push(page: Destination) = if(current==page) this else copy(stack=stack+page)
+    private val baseIndex = stack.indexOfLast { !it.page.sheet }
+    val base get() = stack[baseIndex]
+    val beforeBase get() = stack.getOrNull(baseIndex - 1)?.page
+    fun push(page: Destination): PlayerNavigation {
+        if (current == page) return this
+        // Work and player link to each other. Reuse an existing destination instead
+        // of growing a chain of identical players behind the Back button.
+        if (page.page == Page.Player || page.page == Page.Work) {
+            val previous = stack.indexOfLast { it == page }
+            if (previous >= 0) return copy(stack = stack.take(previous + 1))
+        }
+        return copy(stack = stack + page)
+    }
     fun pop() = if(stack.size==1) this else copy(stack=stack.dropLast(1))
     fun lyrics(): PlayerNavigation {
         val player=stack.indexOfLast { it.page==Page.Player }

@@ -12,6 +12,7 @@ class ExternalCompositionSource(
     val duration: Long,
     val size: Long,
 ) : CompositionSource {
+    override val playbackKey: String get() = uri.toString()
 
     override fun equals(other: Any?): Boolean {
         if (this === other) return true

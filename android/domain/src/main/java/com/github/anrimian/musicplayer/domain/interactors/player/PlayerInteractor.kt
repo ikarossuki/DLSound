@@ -102,8 +102,9 @@ class PlayerInteractor(
             }
             clearListeningRange()
             if (range.pauseAtEnd) {
-                pause()
+                pauseWithCheckpoint(capturePosition = false)
                 seekTo(range.end)
+                trackPositionChangeSubject.onNext(range.end)
                 return true
             }
             return false
@@ -240,7 +241,9 @@ class PlayerInteractor(
         RxUtils.dispose(preparationDisposable)
     }
 
-    fun pause() {
+    fun pause() = pauseWithCheckpoint(capturePosition = true)
+
+    private fun pauseWithCheckpoint(capturePosition: Boolean) {
         isPlayingSubject.onNext(false)
         systemServiceController.stopMusicService()
         eventsDisposable.clear()
@@ -253,7 +256,7 @@ class PlayerInteractor(
         }
         if (isPrepared) {
             pausedTransient = false
-            pauseInternal()
+            pauseInternal(capturePosition)
             playerStateSubject.onNext(PlayerState.PAUSE)
         }
     }
@@ -597,10 +600,17 @@ class PlayerInteractor(
         musicPlayerController.pause()
         restorePausedVolume()
         stopTracingTrackPosition()
-        if (capturePosition && isPrepared && appVisible.value == false && listeningRange.value?.value == null) {
-            // A background checkpoint can lag the decoder by a second. Publish the actual paused position once.
+        if (capturePosition && isPrepared && listeningRange.value?.value == null) {
+            // Both foreground ticks and background checkpoints can trail a busy decoder.
+            // Read once, then allow a seek, source change or resume to cancel the result.
             pausedPositionRead.set(musicPlayerController.getTrackPosition()
-                .subscribe(::updateCurrentPosition, analytics::processNonFatalError))
+                .subscribe({ position ->
+                    if (position >= 0 && position != currentPosition) {
+                        updateCurrentPosition(position)
+                        // MediaSession observes discontinuities, not the foreground playback clock.
+                        trackPositionChangeSubject.onNext(position)
+                    }
+                }, analytics::processNonFatalError))
         }
     }
 

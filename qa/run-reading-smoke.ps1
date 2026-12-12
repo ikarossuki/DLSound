@@ -1,5 +1,10 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Serial, [Parameter(Mandatory)][string]$EvidenceName, [switch]$Review)
+param(
+    [Parameter(Mandatory)][string]$Serial,
+    [Parameter(Mandatory)][string]$EvidenceName,
+    [switch]$Review,
+    [ValidatePattern('^content://[A-Za-z0-9_.-]+/[A-Za-z0-9_./%~:+-]+$')][string]$AudioUri
+)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -10,11 +15,15 @@ $devices = & $adb devices
 if (-not ($devices -match ('^' + [regex]::Escape($Serial) + '\s+device\b'))) {
     throw 'The explicitly selected test device is not online.'
 }
-$testApk = Get-ChildItem -LiteralPath (Join-Path $projectRoot 'android\app\lite\build\outputs\apk\androidTest\nowearModern\debug') -Filter *.apk | Select-Object -First 1
-if (-not $testApk) { throw 'Build the local instrumentation APK first.' }
+$apkDir = Join-Path $projectRoot 'android\app\lite\build\outputs\apk\androidTest\nowearModern\debug'
+$metadata = Join-Path $apkDir 'output-metadata.json'
+if (-not (Test-Path -LiteralPath $metadata)) { throw 'Build the local instrumentation APK first.' }
+$files = @((Get-Content -LiteralPath $metadata -Encoding UTF8 -Raw | ConvertFrom-Json).elements.outputFile)
+if ($files.Count -ne 1 -or $files[0] -notmatch '^[A-Za-z0-9._-]+\.apk$') { throw 'Expected a single test APK.' }
+$testApk = Get-Item -LiteralPath (Join-Path $apkDir $files[0])
 $evidence = Join-Path $projectRoot 'artifacts\device-qa'
 [IO.Directory]::CreateDirectory($evidence) | Out-Null
-& $adb -s $Serial install -r $testApk.FullName
+& $adb -s $Serial install -r -t $testApk.FullName
 if ($LASTEXITCODE -ne 0) { throw 'Test APK installation failed.' }
 if ($Review) {
     $result = & $adb -s $Serial shell am instrument -w -e phase review143 local.dlsound.player.test/com.github.anrimian.musicplayer.qa.LearningSmokeInstrumentation
@@ -27,10 +36,13 @@ if ($Review) {
     $result
     return
 }
+# Supply the same granted document for all three launches, including failure recovery.
+$audioArgs = @()
+if ($AudioUri) { $audioArgs = @('-e', 'audioUri', $AudioUri) }
 $phaseError = $null
 try {
     foreach ($phase in @('edit', 'verify')) {
-        $result = & $adb -s $Serial shell am instrument -w -e phase $phase local.dlsound.player.test/com.github.anrimian.musicplayer.qa.LearningSmokeInstrumentation
+        $result = & $adb -s $Serial shell am instrument -w -e phase $phase @audioArgs local.dlsound.player.test/com.github.anrimian.musicplayer.qa.LearningSmokeInstrumentation
         $result | Set-Content -LiteralPath (Join-Path $evidence "$EvidenceName-$phase.txt") -Encoding utf8
         if (($result -join "`n") -notmatch "PASS reading correction $phase") { throw ($result -join "`n") }
         Write-Output "PASS $phase"
@@ -39,7 +51,7 @@ try {
     $phaseError = $_
 }
 try {
-    $result = & $adb -s $Serial shell am instrument -w -e phase restore local.dlsound.player.test/com.github.anrimian.musicplayer.qa.LearningSmokeInstrumentation
+    $result = & $adb -s $Serial shell am instrument -w -e phase restore @audioArgs local.dlsound.player.test/com.github.anrimian.musicplayer.qa.LearningSmokeInstrumentation
     $result | Set-Content -LiteralPath (Join-Path $evidence "$EvidenceName-restore.txt") -Encoding utf8
     if (($result -join "`n") -notmatch 'PASS reading correction restore') { throw ($result -join "`n") }
     Write-Output 'PASS restore'

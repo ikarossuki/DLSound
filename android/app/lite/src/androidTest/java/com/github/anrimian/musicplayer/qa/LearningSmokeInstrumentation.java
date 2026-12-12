@@ -83,7 +83,18 @@ public class LearningSmokeInstrumentation extends Instrumentation {
         if (cue == null || !cue.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK)) {
             throw new AssertionError("Native subtitle long press unavailable");
         }
-        clickText(word);
+        // A single editable word opens directly. Multiple words use the selection sheet.
+        long deadline = SystemClock.elapsedRealtime() + 8_000;
+        do {
+            AccessibilityNodeInfo root = automation().getRootInActiveWindow();
+            if (findEditable(root) != null) return;
+            if (findText(root, word) != null) {
+                clickText(word);
+                return;
+            }
+            SystemClock.sleep(100);
+        } while (SystemClock.elapsedRealtime() < deadline);
+        throw new AssertionError("Reading editor or word choice missing: " + word);
     }
 
     private void clickText(String text) {

@@ -16,12 +16,18 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.github.anrimian.musicplayer.R
+import com.github.anrimian.musicplayer.core.subtitles.CueKind
+import com.github.anrimian.musicplayer.core.subtitles.ReadingOrigin
+import com.github.anrimian.musicplayer.core.subtitles.SubtitleMode
+import com.github.anrimian.musicplayer.core.subtitles.containsKanji
+import com.github.anrimian.musicplayer.core.subtitles.validReading
+import com.github.anrimian.musicplayer.data.listening.LearningStore
 import com.github.anrimian.musicplayer.di.Components
 import com.github.anrimian.musicplayer.domain.models.player.modes.RepeatMode
 import com.github.anrimian.musicplayer.ui.sleep_timer.SleepTimerDialogFragment
+import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.bottomsheet.BottomSheetDialogFragment
-import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.checkbox.MaterialCheckBox
@@ -32,8 +38,8 @@ import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
 import io.reactivex.rxjava3.android.schedulers.AndroidSchedulers
 import io.reactivex.rxjava3.disposables.CompositeDisposable
-import kotlinx.coroutines.launch
 import java.util.Locale
+import kotlinx.coroutines.launch
 
 /** The only settings entry on the full player; changing settings never creates another player. */
 class PlaybackSettingsDialogFragment : BottomSheetDialogFragment() {

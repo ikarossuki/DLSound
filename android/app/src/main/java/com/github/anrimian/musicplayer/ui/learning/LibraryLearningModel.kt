@@ -9,6 +9,6 @@ internal fun Fragment.libraryLearningModel(): LearningViewModel =
     ViewModelProvider(requireActivity(), object : ViewModelProvider.Factory {
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             @Suppress("UNCHECKED_CAST")
-            return LearningViewModel(requireActivity().application, true) as T
+            return com.github.anrimian.musicplayer.di.listening.ListeningGraph(requireActivity().application).learning(libraryMode = true) as T
         }
     })[LearningViewModel::class.java]

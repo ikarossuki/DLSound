@@ -1,6 +1,7 @@
 package com.github.anrimian.musicplayer.ui.v12
 
-import com.github.anrimian.musicplayer.ui.learning.SubtitleMode
+import com.github.anrimian.musicplayer.core.library.LibrarySort
+import com.github.anrimian.musicplayer.core.subtitles.SubtitleMode
 
 internal enum class LayoutMode(val id: String, val label: String, val sections: List<Section>) {
     Voice("voice","音声模式（默认）",listOf(Section.Works,Section.Folders,Section.Playlists,Section.Me)),
@@ -21,13 +22,6 @@ internal enum class PlaybackRepeat(val id: String, val playerMode: Int) {
     Off("off",0), All("all",1), One("one",2);
     companion object { fun from(mode: Int) = entries.find { it.playerMode == mode } ?: Off }
 }
-internal enum class LibrarySort(val id: String,val label: String) {
-    Default("default","默认顺序"), TitleAsc("title-asc","曲名 · 升序"), TitleDesc("title-desc","曲名 · 降序"),
-    ArtistAsc("artist-asc","音乐人 · 升序"), ArtistDesc("artist-desc","音乐人 · 降序"),
-    AlbumAsc("album-asc","专辑 · 升序"), AlbumDesc("album-desc","专辑 · 降序"),
-    DurationAsc("duration-asc","时长 · 升序"), DurationDesc("duration-desc","时长 · 降序");
-    companion object { fun from(id: String?) = entries.find { it.id == id } ?: Default }
-}
 internal val SubtitleMode.languageCode get() = when(this) {
     SubtitleMode.JAPANESE -> "ja"
     SubtitleMode.CHINESE -> "zh"
@@ -43,3 +37,15 @@ internal data class PlayerPreferences(
 
 internal fun keepLyricsScreenOn(enabled: Boolean, page: Page, tab: PlayerTab, playing: Boolean, resumed: Boolean) =
     enabled && page == Page.Player && tab == PlayerTab.Lyrics && playing && resumed
+
+internal val LibrarySort.label get() = when (this) {
+    LibrarySort.Default -> "默认顺序"
+    LibrarySort.TitleAsc -> "曲名 · 升序"
+    LibrarySort.TitleDesc -> "曲名 · 降序"
+    LibrarySort.ArtistAsc -> "音乐人 · 升序"
+    LibrarySort.ArtistDesc -> "音乐人 · 降序"
+    LibrarySort.AlbumAsc -> "专辑 · 升序"
+    LibrarySort.AlbumDesc -> "专辑 · 降序"
+    LibrarySort.DurationAsc -> "时长 · 升序"
+    LibrarySort.DurationDesc -> "时长 · 降序"
+}

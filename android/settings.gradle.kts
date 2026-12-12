@@ -33,6 +33,15 @@ dependencyResolutionManagement {
         maven {
             url = uri("https://jitpack.io")
         }
+        // Optional Maven-layout cache for offline Android test and lint dependencies.
+        // Keep standard repositories first and never consult this cache in online builds.
+        val checks = file("../downloads/qa-maven")
+        if (gradle.startParameter.isOffline && checks.isDirectory) {
+            maven {
+                name = "LocalVerificationCache"
+                url = checks.toURI()
+            }
+        }
     }
     versionCatalogs {
         create("libsLegacy") {
@@ -51,6 +60,8 @@ include(":app-wear:lite")
 include(":app-wear:sync")
 include(":data")
 include(":data:sync")
+include(":core:library")
+include(":core:subtitles")
 include(":domain")
 include(":domain:sync")
 include(":shared:app")

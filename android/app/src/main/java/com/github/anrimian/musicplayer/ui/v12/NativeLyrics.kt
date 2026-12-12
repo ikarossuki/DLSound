@@ -13,6 +13,10 @@ import android.view.ViewGroup
 import android.widget.*
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.github.anrimian.musicplayer.core.subtitles.LyricFocus
+import com.github.anrimian.musicplayer.core.subtitles.LyricTimeline
+import com.github.anrimian.musicplayer.core.subtitles.ReadingPiece
+import com.github.anrimian.musicplayer.core.subtitles.RenderedCue
 import com.github.anrimian.musicplayer.ui.learning.*
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -48,8 +52,9 @@ internal fun rubyText(pieces: List<ReadingPiece>, show: Boolean, scale: Float): 
         pieces.forEach { piece ->
             val start = length
             append(piece.text)
-            if (show && !piece.reading.isNullOrBlank() && length > start)
-                setSpan(NativeRubySpan(piece.reading,scale), start,length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            val reading = piece.reading
+            if (show && !reading.isNullOrBlank() && length > start)
+                setSpan(NativeRubySpan(reading,scale), start,length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
     }
 
@@ -94,7 +99,7 @@ internal class NativeLyrics(context: Context, initialStyle: LyricStyle,
         edge(30,true); edge(20,false)
         resume.apply { text="回到当前"; setTextColor(style.accent); textSize=13f; visibility=GONE
             setOnClickListener { follow=true; visibility=GONE; center(active.firstOrNull() ?: lastFocus,false) } }
-        addView(resume,LayoutParams(-2,dp(40),Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+        addView(resume,LayoutParams(-2,dp(48),Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
         preview.apply { setTextColor(style.accent); setBackgroundColor(style.wash); setPadding(dp(8),dp(3),dp(8),dp(3)); visibility=GONE }
         addView(preview,LayoutParams(-2,-2,Gravity.END or Gravity.CENTER_VERTICAL))
         lyrics.addOnScrollListener(object: RecyclerView.OnScrollListener() {
@@ -175,8 +180,7 @@ internal class NativeLyrics(context: Context, initialStyle: LyricStyle,
     }
     fun time(position:Long,offset:Long,duration:Long) {
         offsetMs=offset
-        val at=position-offset
-        val next = timeline.focus(at, duration.takeIf { it > 0 } ?: Long.MAX_VALUE)
+        val next = timeline.focus(position, duration.takeIf { it > 0 } ?: Long.MAX_VALUE, offset)
         if (next == focus) return
         val changed = timeline.affected(focus) + timeline.affected(next)
         focus = next
@@ -192,9 +196,9 @@ internal class NativeLyrics(context: Context, initialStyle: LyricStyle,
             val box=LinearLayout(context).apply {
                 layoutParams = RecyclerView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 orientation=LinearLayout.VERTICAL; gravity=Gravity.CENTER
-                setPadding(dp(20),dp(12),dp(20),dp(12)); minimumHeight=dp(64); isFocusable=true }
+                setPadding(dp(26),dp(15),dp(26),dp(15)); minimumHeight=dp(64); isFocusable=true }
             fun line()=TextView(context).apply {
-                breakStrategy=android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE
+                breakStrategy = android.graphics.text.LineBreaker.BREAK_STRATEGY_SIMPLE
                 hyphenationFrequency=android.text.Layout.HYPHENATION_FREQUENCY_NONE
                 gravity=Gravity.CENTER; includeFontPadding=true; setLineSpacing(dp(2).toFloat(),1f)
                 importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO }
@@ -223,11 +227,15 @@ internal class NativeLyrics(context: Context, initialStyle: LyricStyle,
                     setColor(style.accent); cornerRadius = dp(2).toFloat()
                 }
                 h.box.background = android.graphics.drawable.LayerDrawable(arrayOf(
-                    android.graphics.drawable.ColorDrawable(style.wash), marker
+                    android.graphics.drawable.GradientDrawable().apply {
+                        setColor(style.wash)
+                        cornerRadius = dp(18).toFloat()
+                    }, marker
                 )).apply {
-                    setLayerSize(1, dp(3), dp(20))
-                    setLayerInsetLeft(1, dp(7))
-                    setLayerGravity(1, Gravity.LEFT or Gravity.CENTER_VERTICAL)
+                    setLayerInset(0, dp(12), dp(2), dp(12), dp(2))
+                    setLayerSize(1, dp(3), dp(22))
+                    setLayerInsetStart(1, dp(18))
+                    setLayerGravity(1, Gravity.START or Gravity.CENTER_VERTICAL)
                 }
             } else h.box.setBackgroundColor(android.graphics.Color.TRANSPARENT)
             h.ja.setTextColor(if(originalCurrent) style.ink else style.muted); h.zh.setTextColor(if(current) style.ink else style.muted)

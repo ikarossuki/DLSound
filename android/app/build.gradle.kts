@@ -95,7 +95,6 @@ android {
     }
 
     lint {
-        abortOnError = false
         targetSdk = Constants.TARGET_SDK
     }
 }
@@ -118,6 +117,8 @@ dependencies {
     implementation(project(":shared:domain"))
     implementation(project(":shared:data"))
 
+    implementation(project(":core:library"))
+    implementation(project(":core:subtitles"))
     implementation(project(":domain"))
     implementation(project(":data"))
 

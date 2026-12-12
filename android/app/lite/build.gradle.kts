@@ -120,6 +120,8 @@ androidComponents {
 
 dependencies {
     androidTestImplementation(libs.room)
+    androidTestImplementation(project(":core:library"))
+    androidTestImplementation(project(":core:subtitles"))
 
     implementation(project(":shared:app"))
     implementation(project(":shared:domain"))

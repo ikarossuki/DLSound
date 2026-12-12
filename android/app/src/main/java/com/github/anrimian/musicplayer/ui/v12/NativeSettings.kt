@@ -2,24 +2,28 @@ package com.github.anrimian.musicplayer.ui.v12
 
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.viewinterop.AndroidView
 import com.github.anrimian.musicplayer.R
-import com.github.anrimian.musicplayer.ui.learning.CueKind
-import com.github.anrimian.musicplayer.ui.learning.ReadingPiece
-import com.github.anrimian.musicplayer.ui.learning.SubtitleMode
+import com.github.anrimian.musicplayer.core.subtitles.CueKind
+import com.github.anrimian.musicplayer.core.subtitles.ReadingPiece
+import com.github.anrimian.musicplayer.core.subtitles.SubtitleMode
+import com.github.anrimian.musicplayer.data.listening.BundledNotice
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 internal fun customSleepMinutes(text: String): Long? =
@@ -27,8 +31,11 @@ internal fun customSleepMinutes(text: String): Long? =
 
 internal class NativeSettings(private val ui:NativePlayerScreen) {
     private val languages=linkedMapOf(SubtitleMode.JAPANESE to "日文",SubtitleMode.CHINESE to "中文",SubtitleMode.BILINGUAL to "日中双语")
-    private val licenses=mapOf("gpl" to ("GNU GPL v3" to "GPL-3.0.txt"),"kuromoji" to ("Kuromoji 许可证" to "kuromoji-LICENSE.md"),
-        "ipadic" to ("IPADIC 词典声明" to "kuromoji-NOTICE.md"))
+    private val licenses = mapOf(
+        "gpl" to ("GNU GPL v3" to BundledNotice.PLAYER),
+        "kuromoji" to ("Kuromoji 许可证" to BundledNotice.KUROMOJI),
+        "ipadic" to ("IPADIC 词典声明" to BundledNotice.DICTIONARY)
+    )
     private var customSleep by mutableStateOf(false)
     private var checking by mutableStateOf(false)
     private var updateMessage by mutableStateOf("")
@@ -66,42 +73,85 @@ internal class NativeSettings(private val ui:NativePlayerScreen) {
         if (!customSleep) return
         var input by rememberSaveable { mutableStateOf(ui.state.sleep.minutes.takeIf { it > 0 }?.toString().orEmpty()) }
         val minutes = customSleepMinutes(input)
-        AlertDialog(onDismissRequest = { customSleep = false }, title = { Text("自定义睡眠时长") },
-            text = {
-                OutlinedTextField(input, { input = it }, singleLine = true, label = { Text("分钟") },
-                    isError = input.isNotEmpty() && minutes == null,
-                    supportingText = { Text("请输入 1 到 240 之间的整数") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-            },
-            confirmButton = {
-                TextButton(enabled = minutes != null, onClick = {
-                    minutes?.let { ui.host.sleep(SleepSetting(SleepMode.Timer, it)) }
-                    customSleep = false
-                }) { Text("开始定时") }
-            }, dismissButton = { TextButton(onClick = { customSleep = false }) { Text("取消") } })
+        EditorDialog("自定义睡眠时长", { customSleep = false }, minutes != null,
+            confirm = {
+                minutes?.let { ui.host.sleep(SleepSetting(SleepMode.Timer, it)) }
+                customSleep = false
+            }, action = "开始定时") {
+            OutlinedTextField(input, { input = it }, singleLine = true, label = { Text("分钟") },
+                modifier = Modifier.fillMaxWidth(), isError = input.isNotEmpty() && minutes == null,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+            Label("请输入 1 到 240 之间的整数", 13, color = muted)
+        }
     }
 
-    @Composable fun Profile()=with(ui) {
+    @Composable fun Profile() = with(ui) {
         Header("我的")
-        Row(Modifier.padding(horizontal=16.dp,vertical=22.dp),verticalAlignment=Alignment.CenterVertically){
-            Box(Modifier.size(58.dp).clip(RoundedCornerShape(50)).background(line),contentAlignment=Alignment.Center){Glyph(R.drawable.dls_person,26)}
-            Column(Modifier.padding(start=14.dp)){Label("本地用户",20,bold=true);Label("偏好保存在此设备",12,muted)}
+        val marks = state.study.bookmarks
+        val recent = marks.maxByOrNull { it.created }
+        val reminder = if (recent == null) "从播放器保存时间点或片段" else recent.title + " · " + clock(recent.start)
+        LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp)) {
+            item {
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(panel)
+                    .clickable(role = Role.Button) { go(Page.Marks) }.padding(18.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(48.dp).background(accentPanel, RoundedCornerShape(16.dp)),
+                        contentAlignment = Alignment.Center) { Glyph(R.drawable.dls_book, 24, green) }
+                    Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
+                        Label("我的书签", 18, bold = true)
+                        Label(reminder, 13, color = muted, modifier = Modifier.padding(top = 4.dp), lines = 2)
+                    }
+                    if (marks.isNotEmpty()) Label(marks.size.toString(), 17, color = green, bold = true, modifier = Modifier.padding(end = 8.dp))
+                    Glyph(R.drawable.dls_right, 16, muted)
+                }
+                Spacer(Modifier.height(16.dp))
+            }
+            item { ListRow(NativeRow("设置", "播放、字幕与外观", R.drawable.dls_settings,
+                profile = true) { go(Page.Settings) }) }
+            item { ListRow(NativeRow("关于 DL Sound", "版本、更新与开源许可", R.drawable.dls_info,
+                profile = true) { go(Page.About) }) }
         }
-        Rows(listOf(NativeRow("我的书签","回听已保存的时间点和片段",R.drawable.dls_book,profile=true){go(Page.Marks)},
-            NativeRow("设置","播放、字幕与文件访问",R.drawable.dls_sliders,profile=true){go(Page.Settings)},
-            NativeRow("关于 DL Sound","版本、更新与开源许可",R.drawable.dls_info,profile=true){go(Page.About)}),"profile/me")
     }
+
+    @Composable private fun Appearance() = with(ui) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Label("主题", 16, bold = true)
+            Segments(PlayerTheme.entries.map { it.label }, prefs.theme.ordinal, Modifier.fillMaxWidth()) {
+                host.theme(PlayerTheme.entries[it])
+            }
+            Spacer(Modifier.height(6.dp))
+            Label("界面模式", 16, bold = true)
+            LayoutMode.entries.forEach { mode ->
+                val active = prefs.layoutMode == mode
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(if (active) panel else paper)
+                    .selectable(active, role = Role.RadioButton) { host.setLayout(mode) }.padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Label(mode.label, 15, color = if (active) green else ink, bold = true)
+                        Label(if (mode == LayoutMode.Voice) "从作品库继续收听，按声优或社团找作品。"
+                            else "从文件夹开始，底部保留专辑与音乐人。作品库在文件夹的更多操作里。",
+                            13, color = muted, modifier = Modifier.padding(top = 6.dp))
+                    }
+                    Spacer(Modifier.width(16.dp))
+                    RadioButton(selected = active, onClick = null)
+                }
+            }
+        }
+    }
+
     @Composable fun Show(dest:Destination)=with(ui) {
         val page=dest.page
         val title=when(page){Page.Settings->"设置";Page.Playback->"播放";Page.Display->"字幕显示";Page.Subtitles->"字幕与读音";Page.Appearance->"外观";
             Page.Files->"文件与曲库";Page.Track->"本曲字幕";Page.About->"关于 DL Sound";Page.Licenses->"开源许可";Page.Notices->"第三方声明";else->licenses[dest.key]?.first.orEmpty()}
         Header(title,"返回上一页")
+        if (page == Page.Appearance) { Appearance(); return@with }
         val theme=prefs.theme.label
         var offsetKey by remember { mutableStateOf<String?>(null) }
         offsetKey?.let { key ->
             var value by remember(key){mutableFloatStateOf(state.subtitles.offset.toFloat())}
-            AlertDialog(onDismissRequest={offsetKey=null},title={Label("字幕偏移",18)},text={Column{
-                Label("${value.toLong()} ms")
+            AlertDialog(modifier = Modifier.padding(horizontal = 14.dp), onDismissRequest={offsetKey=null},title={Label("字幕偏移",18)},text={Column{
+                Label("${value.toLong()} ms", 15)
                 Box(Modifier.fillMaxWidth().clearAndSetSemantics {
                     contentDescription = "字幕偏移"
                     progressBarRangeInfo = ProgressBarRangeInfo(value, -5000f..5000f, 99)
@@ -115,17 +165,19 @@ internal class NativeSettings(private val ui:NativePlayerScreen) {
                         onValueChangeFinished = { host.setSubtitleOffset(key,value.toLong()) })
                 }
                 Label("正值让本曲字幕晚出现，负值让字幕提前。",14)
-            }},confirmButton={TextButton(onClick={offsetKey=null}){Label("完成")}},dismissButton={TextButton(onClick={host.setSubtitleOffset(key,0);offsetKey=null}){Label("重置为 0 ms")}})
+            }},confirmButton={TextButton(onClick={offsetKey=null}){Label("完成", 15)}},dismissButton={TextButton(onClick={host.setSubtitleOffset(key,0);offsetKey=null}){Label("重置为 0 ms", 15)}})
         }
         val scope=rememberCoroutineScope()
-        fun row(name:String,detail:String="",meta:String="",icon:Int=0,run:()->Unit)=NativeRow(name,detail,icon,meta,profile=true,titleLines=if(page==Page.Track) 2 else 1,open=run)
+        fun row(name:String,detail:String="",meta:String="",icon:Int=0,run:()->Unit)=NativeRow(name,detail,icon,meta,profile=true,titleLines=2,open=run)
+        fun toggle(title: String, checked: Boolean, description: String = "", action: () -> Unit) =
+            NativeRow(title, description, profile = true, titleLines = 2, checked = checked, open = action)
         val items=mutableListOf<NativeRow>()
         when(page) {
 
             Page.Settings -> {
-                items+=row("播放","均衡器、速度、顺序与睡眠定时",speedLabel(),R.drawable.dls_volume){go(Page.Playback)}
-                items+=row("字幕与读音","语言、假名与字幕样式",languageName(),R.drawable.dls_languages){go(Page.Subtitles)}
-                items+=row("外观",meta=theme,icon=R.drawable.dls_appearance){go(Page.Appearance)}
+                items+=row("播放","均衡器、速度与定时",speedLabel(),R.drawable.dls_volume){go(Page.Playback)}
+                items+=row("字幕与读音","语言与假名",languageName(),R.drawable.dls_languages){go(Page.Subtitles)}
+                items+=row("外观","主题与界面模式",meta=theme,icon=R.drawable.dls_appearance){go(Page.Appearance)}
                 items+=row("文件与曲库","媒体权限、字幕目录与备份",icon=R.drawable.dls_folder){go(Page.Files)}
             }
             Page.Playback -> {
@@ -134,12 +186,10 @@ internal class NativeSettings(private val ui:NativePlayerScreen) {
                 items+=row("播放顺序",meta=orderName(),icon=R.drawable.dls_repeat){order()}
                 items+=row("睡眠定时",meta=sleepLabel(),icon=R.drawable.dls_clock){sleep()}
             }
-            Page.Appearance -> {
-                items+=row("界面模式",meta=prefs.layoutMode.label){choose("界面模式",LayoutMode.entries.map {it.label},prefs.layoutMode.ordinal){host.setLayout(LayoutMode.entries[it])}}
-                items+=row("主题",meta=theme){choose("主题",PlayerTheme.entries.map {it.label},prefs.theme.ordinal){host.theme(PlayerTheme.entries[it])}}
-            }
             Page.Subtitles,Page.Display -> {
-                Column(Modifier.fillMaxWidth().padding(12.dp),horizontalAlignment=Alignment.CenterHorizontally) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = if (sheet) 0.dp else 20.dp, vertical = 10.dp)
+                    .clip(RoundedCornerShape(18.dp)).background(panel).padding(18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally) {
                     if(prefs.language!=SubtitleMode.CHINESE) {
                         val tint=ink.toArgb()
                         AndroidView(factory={android.widget.TextView(it)},update={label ->
@@ -147,37 +197,40 @@ internal class NativeSettings(private val ui:NativePlayerScreen) {
                             label.text=rubyText(listOf(ReadingPiece("明日",0,"あした"),ReadingPiece("、また。",2)),prefs.ruby,prefs.rubyScale)
                         })
                     }
-                    if(prefs.language!=SubtitleMode.JAPANESE) Label("明天见。",16,muted)
+                    if(prefs.language!=SubtitleMode.JAPANESE) Label("明天见。",16, color = muted)
                 }
                 items+=row("字幕语言",meta=languageName()){choose("字幕语言",languages.values.toList(),languages.keys.indexOf(prefs.language)){host.language(languages.keys.elementAt(it))}}
                 val ruby=prefs.ruby
-                items+=row("显示读音",meta=if(ruby) "开启" else "关闭"){host.ruby(!ruby)}
+                items+=toggle("显示读音", ruby){host.ruby(!ruby)}
                 val font=prefs.font
                 items+=row("字幕字号",meta="$font sp"){val opts=listOf(16,18,20,23,24,28,32,40); choose("字幕字号",opts.map { "$it sp" },opts.indexOf(font)){host.font(opts[it])}}
                 val scale=prefs.rubyScale
                 items+=row("读音大小",meta="${Math.round(scale*100)}%"){val opts=listOf(.34,.42,.55);choose("读音大小",listOf("小","标准","大"),opts.indexOfFirst { kotlin.math.abs(it-scale)<.01 }){host.rubyScale(opts[it].toFloat())}}
-                items+=row("歌词页保持常亮","仅在歌词页播放时生效",if(prefs.keepScreenOn) "开启" else "关闭"){host.keepScreenOn(!prefs.keepScreenOn)}
+                items+=toggle("歌词页保持常亮",prefs.keepScreenOn,"仅在歌词页播放时生效"){host.keepScreenOn(!prefs.keepScreenOn)}
                 val depth=prefs.depth
-                items+=row("立体歌词",meta=if(depth) "开启" else "关闭"){host.depth(!depth)}
+                items+=toggle("立体歌词", depth){host.depth(!depth)}
             }
             Page.Track -> {
                 val t=current
                 if(t==null){Block("请先打开音轨");return@with}
-                Block(t.title,18)
+                val source = learning.subtitleName.ifBlank { host.getString(learning.subtitleStatus) }
+                Row(Modifier.fillMaxWidth().padding(vertical = 10.dp).clip(RoundedCornerShape(16.dp))
+                    .background(panel).padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Cover(t, 144, Modifier.size(44.dp))
+                    Column(Modifier.padding(start = 12.dp)) {
+                        Label(t.title, 15, bold = true, lines = 1)
+                        Label(source, 13, color = muted, lines = 2)
+                    }
+                }
                 if (host.ownsSubtitle(t.id) && learning.document?.cues?.any {
-                    it.kind == com.github.anrimian.musicplayer.ui.learning.CueKind.DIALOGUE
+                    it.kind == com.github.anrimian.musicplayer.core.subtitles.CueKind.DIALOGUE
                 } == true) items += row("查找台词", icon=R.drawable.dls_search) { go(Page.LyricSearch,t.id) }
-                items+=row("分别选择日文和中文字幕",icon=R.drawable.dls_folder){host.selectPair()}
+                items+=row("配对日文和中文字幕",icon=R.drawable.dls_folder){host.selectPair()}
                 if(state.subtitles.pairRule) items+=row("取消本目录双字幕规则"){host.clearSubtitleRule()}
                 items+=row("导入字幕",icon=R.drawable.dls_book){host.selectSubtitle()}
-                val source = learning.subtitleName.ifBlank { host.getString(learning.subtitleStatus) }
-                if (state.subtitles.manual) {
-                    items += row("恢复自动匹配", source) { host.automaticSubtitles() }
-                } else {
-                    items += row("字幕来源", source) { host.error(host.getString(learning.subtitleStatus)) }
-                }
-                items+=row("个人读音","修正当前句"){host.correctReading(state.subtitles.key)}
-                items+=row("字幕偏移",meta="${state.subtitles.offset} ms"){if(state.subtitles.key.isBlank()) host.error("当前音轨没有可校准的字幕") else offsetKey=state.subtitles.key}
+                if (state.subtitles.manual) items += row("恢复自动匹配") { host.automaticSubtitles() }
+                items+=row("个人读音","修正当前句",icon=R.drawable.dls_languages){host.correctReading(state.subtitles.key)}
+                items+=row("字幕偏移",icon=R.drawable.dls_clock,meta="${state.subtitles.offset} ms"){if(state.subtitles.key.isBlank()) host.error("当前音轨没有可校准的字幕") else offsetKey=state.subtitles.key}
             }
             Page.Files -> {
                 items+=row("音声根目录","管理授权目录与扫描",state.library.roots.entries.size.toString(),R.drawable.dls_folder){go(Page.VoiceRoots)}
@@ -188,15 +241,34 @@ internal class NativeSettings(private val ui:NativePlayerScreen) {
                 items+=row("恢复备份","先放好音频，再选择备份文件"){host.importBackup()}
             }
             Page.About -> {
-                Block("DL Sound  "+state.environment.appVersion,21)
-                Block(state.environment.buildKind+" · "+state.environment.buildCode)
-                items+=row("检查更新",updateMessage,icon=R.drawable.dls_info){
-                    if(!checking) scope.launch {
-                        checking=true;updateMessage="正在检查更新…"
-                        try { val result=host.checkUpdate();updateMessage=result.message;available=result.available }
-                        catch(e:kotlinx.coroutines.CancellationException){throw e}
-                        catch(e:Exception){updateMessage="未能连接，请稍后重试"}
-                        finally {checking=false}
+                Column(Modifier.fillMaxWidth().padding(20.dp).background(panel, RoundedCornerShape(20.dp)).padding(22.dp)) {
+                    Glyph(R.drawable.dls_headphones, 32, green)
+                    Label("DL Sound", 24, bold = true, modifier = Modifier.padding(top = 10.dp))
+                    Label(state.environment.appVersion + " · " + state.environment.buildKind + " · " +
+                        state.environment.buildCode, 14, color = muted)
+                }
+                items += row("检查更新", updateMessage, icon = R.drawable.dls_info) {
+                    if (!checking) scope.launch {
+                        checking = true
+                        available = false
+                        updateMessage = "正在检查更新…"
+                        try {
+                            val result = host.checkUpdate()
+                            available = result?.newer == true
+                            updateMessage = when {
+                                result == null -> "GitHub 暂未提供公开发行版。"
+                                result.newer -> "发现新版本 ${result.latestTag}"
+                                '-' in state.environment.appVersion -> "当前为开发版本，最新正式版为 ${result.latestTag}。"
+                                else -> "当前已是最新版本。"
+                            }
+                        } catch (cancelled: CancellationException) {
+                            updateMessage = ""
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            updateMessage = "无法获取版本信息，请稍后重试。"
+                        } finally {
+                            checking = false
+                        }
                     }
                 }
                 if(available) items+=row("前往 GitHub 下载"){host.openRelease()}
@@ -205,8 +277,28 @@ internal class NativeSettings(private val ui:NativePlayerScreen) {
             Page.Licenses -> {items+=row("DL Sound 与上游播放器","GNU GPL v3"){go(Page.License,"gpl")};items+=row("Kuromoji","Apache License 2.0"){go(Page.License,"kuromoji")}}
             Page.Notices -> items+=row("IPADIC 词典","词典数据与声明"){go(Page.License,"ipadic")}
             Page.License -> {
-                val file=licenses[dest.key]?.second ?: return@with
-                Column(Modifier.verticalScroll(rememberScrollState())) { Block(remember(file){ host.assets.open("himitsu/licenses/$file").bufferedReader().use { it.readText() } }) };return@with
+                val notice = licenses[dest.key]?.second ?: return@with
+                val body by produceState("正在打开…", notice) {
+                    value = try {
+                        host.readNotice(notice)
+                    } catch (failure: java.io.IOException) {
+                        "无法读取内置声明。"
+                    }
+                }
+                val paragraphs = remember(body) { noticeParagraphs(body) }
+                LazyColumn(
+                    contentPadding = PaddingValues(horizontal = 20.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    items(paragraphs) { paragraph ->
+                        SelectionContainer {
+                            if (paragraph.heading) Label(paragraph.text, 16, bold = true,
+                                modifier = Modifier.semantics { heading() })
+                            else Label(paragraph.text, 14, color = muted)
+                        }
+                    }
+                }
+                return@with
             }
             else -> Unit
         }

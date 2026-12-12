@@ -9,14 +9,19 @@ import android.net.Uri
 import android.os.FileObserver
 import android.os.SystemClock
 import android.provider.MediaStore
+import com.github.anrimian.musicplayer.core.library.BrowserLocation
+import com.github.anrimian.musicplayer.core.subtitles.LrcDecoder
+import com.github.anrimian.musicplayer.core.subtitles.textFingerprint
+import com.github.anrimian.musicplayer.data.listening.LearningStore
+import com.github.anrimian.musicplayer.data.listening.LibraryBackup
+import com.github.anrimian.musicplayer.data.listening.PlayerSettingsStore
 import com.github.anrimian.musicplayer.ui.learning.*
-import com.github.anrimian.musicplayer.ui.v12.LibraryBackup
-import kotlinx.coroutines.runBlocking
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
+import org.json.JSONObject
 
 /** Runs inside the debug app on the dedicated phone AVD with the DLSoundMatrix audio fixtures. */
 object ReviewRegression {
@@ -61,7 +66,7 @@ object ReviewRegression {
         } finally { imported.edit().remove(key).commit() }
         passed("03 malformed incoming and persisted aliases")
 
-        val backup = LibraryBackup(store, emptyMap(), emptyMap())
+        val backup = LibraryBackup(store, emptyMap(), emptyMap(), component.compositionsDao(), component.playlistsInteractor(), component.storageSourceRepository(), component.contentSourceHelper())
         runBlocking {
             val doc = backup.export(JSONObject().put("theme", "invalid"), emptySet())
             val listName = "review-$origin"
@@ -74,13 +79,27 @@ object ReviewRegression {
         val prefs = context.getSharedPreferences("review-$origin", 0)
         try {
             prefs.edit().putStringSet("favorites", setOf("removed")).commit()
+            val settings = PlayerSettingsStore(prefs)
+            settings.browser = BrowserLocation(true, "/music/1")
             prefs.edit().putStringSet("favorites", setOf("new")).commit()
-            check(LibraryBackup.mergedFavorites(prefs, setOf("imported")) == setOf("new", "imported"))
+            settings.restoreLibrary(setOf("imported"), null)
+            check(settings.favorites == setOf("new", "imported"))
+            check(settings.browser == BrowserLocation(true, "/music/1"))
+            settings.restoreLibrary(emptySet(), false)
+            check(settings.browser == BrowserLocation(false, ""))
+            prefs.edit().putString("folderBrowser", "{").commit()
+            check(settings.browser == BrowserLocation())
+            settings.previousRepeat = 1
+            check(settings.previousRepeat == 1)
+            settings.previousRepeat = null
+            check(settings.previousRepeat == null)
+            settings.recordPermissions(mapOf("audio" to false, "video" to true))
+            check(settings.previouslyDenied("audio") && !settings.previouslyDenied("video"))
         } finally { context.deleteSharedPreferences("review-$origin") }
         passed("05 merge uses live favorites")
 
         lateinit var model: LearningViewModel
-        test.runOnMainSync { model = LearningViewModel(context.applicationContext as Application, incoming = true) }
+        test.runOnMainSync { model = com.github.anrimian.musicplayer.di.listening.ListeningGraph(context.applicationContext as Application).learning(incoming = true) }
         val file = File.createTempFile("review-", ".lrc", context.cacheDir)
         val closes = AtomicInteger()
         val observer = object : FileObserver(file.path, CLOSE_NOWRITE) {
@@ -134,7 +153,13 @@ object ReviewRegression {
             val playlists = component.playlistsInteractor()
             val name = "QA-review-" + origin
             val list = playlists.createPlaylist(name).blockingGet()
-            playlists.addCompositionsToPlaylist(listOf(songs[0], songs[1], songs[0]), list, false, false).blockingGet()
+            val expected = listOf(songs[0], songs[1], songs[0])
+            val added = playlists.addCompositionsToPlaylist(expected, list, false, false).blockingGet()
+            check(added.map { it.id } == expected.map { it.id })
+            val stored = playlists.getCompositionsObservable(list.id, null).firstOrError().blockingGet()
+            check(stored.map { it.id } == expected.map { it.id })
+            check(stored.map { it.entryId }.distinct().size == expected.size)
+            passed("playlist keeps A-B-A order and independent entries")
             output.appendLine("TEST_PLAYLIST=" + list.id)
         }
         val max = 9_007_199_254_740_991L
