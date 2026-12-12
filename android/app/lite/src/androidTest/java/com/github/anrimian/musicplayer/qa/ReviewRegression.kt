@@ -9,13 +9,18 @@ import android.net.Uri
 import android.os.FileObserver
 import android.os.SystemClock
 import android.provider.MediaStore
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import com.github.anrimian.musicplayer.core.library.BrowserLocation
 import com.github.anrimian.musicplayer.core.subtitles.LrcDecoder
 import com.github.anrimian.musicplayer.core.subtitles.textFingerprint
 import com.github.anrimian.musicplayer.data.listening.LearningStore
 import com.github.anrimian.musicplayer.data.listening.LibraryBackup
 import com.github.anrimian.musicplayer.data.listening.PlayerSettingsStore
-import com.github.anrimian.musicplayer.ui.learning.*
+import com.github.anrimian.musicplayer.data.listening.SafLearningFiles
+import com.github.anrimian.musicplayer.di.listening.ListeningGraph
+import com.github.anrimian.musicplayer.ui.learning.LearningViewModel
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
@@ -98,9 +103,52 @@ object ReviewRegression {
         } finally { context.deleteSharedPreferences("review-$origin") }
         passed("05 merge uses live favorites")
 
+        ReviewStorage(context).use { verifySubtitleImport(test, it, ::passed) }
+        passed("isolated subtitle bindings and cache removed")
+        runBlocking {
+            val songs = component.libraryRepository().getAllCompositionsObservable(null).firstOrError().blockingGet()
+                .filter { it.title.startsWith("DLMatrix-") }.distinctBy { it.id }.take(2)
+            check(songs.size == 2)
+            val playlists = component.playlistsInteractor()
+            val name = "QA-review-" + origin
+            val list = playlists.createPlaylist(name).blockingGet()
+            try {
+                val expected = listOf(songs[0], songs[1], songs[0])
+                val added = playlists.addCompositionsToPlaylist(expected, list, false, false).blockingGet()
+                check(added.map { it.id } == expected.map { it.id })
+                val stored = playlists.getCompositionsObservable(list.id, null).firstOrError().blockingGet()
+                check(stored.map { it.id } == expected.map { it.id })
+                check(stored.map { it.entryId }.distinct().size == expected.size)
+                passed("playlist keeps A-B-A order and independent entries")
+            } finally {
+                playlists.deletePlaylist(list.id)
+            }
+            check(playlists.getPlaylistsObservable().firstOrError().blockingGet().none { it.id == list.id })
+            passed("temporary review playlist removed")
+        }
+        val max = 9_007_199_254_740_991L
+        check(LrcDecoder.decode("[offset:-$max]\n[00:00.000]人").cues.single().startMs == max)
+        check(LrcDecoder.decode("[offset:-$max]\n[00:00.001]人").cues.isEmpty())
+        passed("19 offset safe-integer boundary")
+        return output.toString()
+    }
+
+    private fun verifySubtitleImport(test: Instrumentation, context: ReviewStorage, passed: (String) -> Unit) {
+        val store = LearningStore(context)
+        val file = File.createTempFile("review-", ".lrc", context.filesDir)
+        val source = Uri.fromFile(file)
+        val models = ViewModelStore()
         lateinit var model: LearningViewModel
-        test.runOnMainSync { model = com.github.anrimian.musicplayer.di.listening.ListeningGraph(context.applicationContext as Application).learning(incoming = true) }
-        val file = File.createTempFile("review-", ".lrc", context.cacheDir)
+        test.runOnMainSync {
+            val graph = ListeningGraph(context.applicationContext as Application)
+            model = ViewModelProvider(models, object : ViewModelProvider.Factory {
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    @Suppress("UNCHECKED_CAST")
+                    return LearningViewModel(store, SafLearningFiles(context), graph.listening::subtitleSource,
+                        graph.externalPlayer, graph.player, libraryMode = false, incoming = true, folderSession = false) as T
+                }
+            })[LearningViewModel::class.java]
+        }
         val closes = AtomicInteger()
         val observer = object : FileObserver(file.path, CLOSE_NOWRITE) {
             override fun onEvent(event: Int, path: String?) { closes.incrementAndGet() }
@@ -126,16 +174,16 @@ object ReviewRegression {
             file.writeText((0 until 1600).joinToString("\n") { "[${it}:00.000]{山|やま}｜山" })
             observer.startWatching()
             val a = open("DLMatrix-mp3-vtt.mp3")
-            test.runOnMainSync { model.selectSubtitle(Uri.fromFile(file), a) }
-            awaitState { model.state.value.rendered.size == 1600 }
+            test.runOnMainSync { model.selectSubtitle(source, a) }
+            awaitState { model.state.value.rendered.size == 1600 && store.manualUri(a) == source.toString() }
             val first = model.state.value
             val cue = first.rendered.first()
             check(cue.pieces.first().reading == "やま")
             check(closes.get() == 1) { "Manual import closed source ${closes.get()} times" }
             passed("08 and 10 render 1600 Ruby cues and read manual source once")
             val b = open("DLMatrix-wav-vtt.wav")
-            test.runOnMainSync { model.selectSubtitle(Uri.fromFile(file), b) }
-            awaitState { model.state.value.rendered.size == 1600 }
+            test.runOnMainSync { model.selectSubtitle(source, b) }
+            awaitState { model.state.value.rendered.size == 1600 && store.manualUri(b) == source.toString() }
             val doc = requireNotNull(first.document)
             val piece = cue.pieces.first()
             test.runOnMainSync { model.correct(a, doc.fingerprint, cue.cue.id, 0, "かわ", piece) }
@@ -143,29 +191,7 @@ object ReviewRegression {
             passed("07 stale correction refused on second track with identical subtitles")
         } finally {
             observer.stopWatching()
-            test.runOnMainSync { model.automaticSubtitle() }
-            file.delete()
+            test.runOnMainSync { models.clear() }
         }
-        runBlocking {
-            val songs = component.libraryRepository().getAllCompositionsObservable(null).firstOrError().blockingGet()
-                .filter { it.title.startsWith("DLMatrix-") }.distinctBy { it.id }.take(2)
-            check(songs.size == 2)
-            val playlists = component.playlistsInteractor()
-            val name = "QA-review-" + origin
-            val list = playlists.createPlaylist(name).blockingGet()
-            val expected = listOf(songs[0], songs[1], songs[0])
-            val added = playlists.addCompositionsToPlaylist(expected, list, false, false).blockingGet()
-            check(added.map { it.id } == expected.map { it.id })
-            val stored = playlists.getCompositionsObservable(list.id, null).firstOrError().blockingGet()
-            check(stored.map { it.id } == expected.map { it.id })
-            check(stored.map { it.entryId }.distinct().size == expected.size)
-            passed("playlist keeps A-B-A order and independent entries")
-            output.appendLine("TEST_PLAYLIST=" + list.id)
-        }
-        val max = 9_007_199_254_740_991L
-        check(LrcDecoder.decode("[offset:-$max]\n[00:00.000]人").cues.single().startMs == max)
-        check(LrcDecoder.decode("[offset:-$max]\n[00:00.001]人").cues.isEmpty())
-        passed("19 offset safe-integer boundary")
-        return output.toString()
     }
 }

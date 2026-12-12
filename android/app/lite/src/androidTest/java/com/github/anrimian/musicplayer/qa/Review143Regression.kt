@@ -5,8 +5,6 @@ package com.github.anrimian.musicplayer.qa
 import android.app.Instrumentation
 import android.content.ContentValues
 import android.content.Context
-import android.content.ContextWrapper
-import android.content.pm.ApplicationInfo
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import android.provider.DocumentsContract
@@ -22,32 +20,20 @@ import com.github.anrimian.musicplayer.data.listening.StudyRecords
 import com.github.anrimian.musicplayer.domain.models.composition.InitialSource
 import com.github.anrimian.musicplayer.domain.models.composition.LocalFileStatus
 import java.io.File
-import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
 
 object Review143Regression {
     @JvmStatic fun run(test: Instrumentation): String {
         val base = test.targetContext
-        val prefix = "review143-" + UUID.randomUUID()
-        val directory = File(base.cacheDir, prefix).apply { check(mkdir()) }
-        val used = mutableSetOf<String>()
-        val context = object : ContextWrapper(base) {
-            override fun getApplicationInfo() = ApplicationInfo(base.applicationInfo).also { it.dataDir = directory.path }
-            override fun getSharedPreferences(name: String, mode: Int) =
-                base.getSharedPreferences("$prefix-$name", mode).also { used.add("$prefix-$name") }
-        }
-        return try {
-            migrationAndBookmarks(context, directory)
+        return ReviewStorage(base).use { context ->
+            migrationAndBookmarks(context, context.filesDir)
             folderResume(context)
             queue(base)
             "PASS WebView first migration and earlier-import repair\n" +
                 "PASS bookmark URI identity and preservation of edits and deletions\n" +
                 "PASS portable progress, missing metadata and file replacement\n" +
                 "PASS sparse ordered and shuffled queue, move, undo and clear\n"
-        } finally {
-            used.forEach(base::deleteSharedPreferences)
-            directory.deleteRecursively()
         }
     }
 

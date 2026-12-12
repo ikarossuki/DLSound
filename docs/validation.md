@@ -60,6 +60,17 @@ adb -s $serial shell am instrument -w -e runnerBuilder de.mannodermaus.junit5.An
 
 [设备脚本](../qa/run-reading-smoke.ps1)安装测试包，分三次启动验证修改、持久化和恢复。记录位于 `artifacts/device-qa/`。用例失败时检查恢复日志和实际字幕。仅检查上方假名的位置时，直接观察签名包即可。
 
+## 重复验证手工导入与队列
+
+在同一个测试模拟器的 `Music/DLSoundMatrix/` 目录准备 `DLMatrix-mp3-vtt.mp3` 和 `DLMatrix-wav-vtt.wav`，以及各自同名的 VTT。允许调试包读取音频，再从「作品」右上角的加号授权这个测试目录，确保能读取同名字幕。等系统媒体库和应用曲库都显示这两条音轨。执行下列命令前准备好上节的设备测试包。
+
+```powershell
+./qa/run-reading-smoke.ps1 -Serial emulator-5588 -EvidenceName review-first -Review
+./qa/run-reading-smoke.ps1 -Serial emulator-5588 -EvidenceName review-second -Review
+```
+
+每轮验证旧数据迁移、进度、队列、重复歌单项，以及在两条音轨上手工导入相同的 1,600 句带假名字幕。测试为字幕绑定和缓存分配独立空间，结束时释放，并移除本轮创建的临时歌单。两轮结束后从文件夹依次播放这两条音轨，检查同名 VTT 仍然生效。如果测试前已有手工绑定，应保持该选择。
+
 ## 签名包的整页对照
 
 在同一设备使用相同曲库、当前音轨、暂停位置、偏好和显示设置。先拍正式包，再安装候选包。每组记录版本、签名校验、APK 摘要、屏幕像素、密度和字体比例。保留完整截图，特别检查以下相邻元素。

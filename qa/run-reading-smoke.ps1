@@ -32,7 +32,9 @@ if ($Review) {
     $result
     $result = & $adb -s $Serial shell am instrument -w -e phase review local.dlsound.player.test/com.github.anrimian.musicplayer.qa.LearningSmokeInstrumentation
     $result | Set-Content -LiteralPath (Join-Path $evidence "$EvidenceName-review.txt") -Encoding utf8
-    if (($result -join "`n") -notmatch 'PASS 19 offset safe-integer boundary') { throw ($result -join "`n") }
+    foreach ($required in @('isolated subtitle bindings and cache removed', 'temporary review playlist removed', '19 offset safe-integer boundary')) {
+        if (($result -join "`n") -notmatch "PASS $required") { throw ($result -join "`n") }
+    }
     $result
     return
 }
