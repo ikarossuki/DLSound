@@ -140,6 +140,9 @@ internal class LearningStore(context: Context) {
     var rubyScale: Float
         get() = display.getFloat("ruby-scale", .42f).coerceIn(.25f, .75f)
         set(value) { if (value.isFinite()) display.edit().putFloat("ruby-scale", value.coerceIn(.25f, .75f)).apply() }
+    var keepScreenOn: Boolean
+        get() = display.getBoolean("keepScreenOn", false)
+        set(value) { display.edit().putBoolean("keepScreenOn", value).apply() }
     var depthEnabled: Boolean
         get() = display.getBoolean("depth-enabled", true)
         set(value) { display.edit().putBoolean("depth-enabled", value).apply() }
@@ -206,9 +209,17 @@ internal class LearningStore(context: Context) {
     }
 
     companion object {
+        const val VOICE_ROOTS_KEY = "voiceRootUris"
         /** A SAF tree grant is sufficient for playback of a user-selected learning track. */
         @JvmStatic
         fun hasAudioReadGrant(context: Context): Boolean = runCatching {
+            // The library queue can play a document without the broad MediaStore permission.
+            // Only roots the user selected for audio, and still holds, qualify.
+            val roots = context.getSharedPreferences("dlsound-player",Context.MODE_PRIVATE)
+                .getStringSet(VOICE_ROOTS_KEY,emptySet()).orEmpty()
+            if (roots.isNotEmpty() && context.contentResolver.persistedUriPermissions.any {
+                    it.isReadPermission && it.uri.toString() in roots
+                }) return@runCatching true
             val saved = context.getSharedPreferences("himitsu-learning-v1", Context.MODE_PRIVATE)
                 .getString("track", null) ?: return@runCatching false
             val track = android.net.Uri.parse(saved)

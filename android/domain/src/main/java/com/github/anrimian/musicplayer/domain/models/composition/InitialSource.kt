@@ -4,7 +4,8 @@ package com.github.anrimian.musicplayer.domain.models.composition
 enum class InitialSource(val id: Int) {
     LOCAL(1),
     REMOTE(2),
-    APP(3);
+    APP(3),
+    SAF(4);
 
     companion object {
         private val idMap = HashMap<Int, InitialSource>().apply {

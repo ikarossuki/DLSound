@@ -36,6 +36,17 @@ import java.util.LinkedList
 @SuppressLint("RestrictedApi")
 internal object Migrations {
 
+    val MIGRATION_22_23 = object : Migration(22, 23) {
+        override fun migrate(db: SupportSQLiteDatabase) {
+            db.execSQL("""CREATE TABLE voice_documents (
+                path TEXT NOT NULL PRIMARY KEY, audioId INTEGER NOT NULL, uri TEXT, parentUri TEXT NOT NULL,
+                workPath TEXT NOT NULL, folderCover TEXT NOT NULL, workCover TEXT NOT NULL, size INTEGER NOT NULL,
+                modified INTEGER NOT NULL, duration INTEGER NOT NULL, FOREIGN KEY(audioId) REFERENCES compositions(id)
+                ON UPDATE NO ACTION ON DELETE CASCADE)""")
+            db.execSQL("CREATE UNIQUE INDEX index_voice_documents_audioId ON voice_documents(audioId)")
+        }
+    }
+
     val MIGRATION_21_22: Migration = object : Migration(21, 22) {
         override fun migrate(db: SupportSQLiteDatabase) {
             db.execSQL("ALTER TABLE file_positions ADD COLUMN lastHeard INTEGER NOT NULL DEFAULT 0")

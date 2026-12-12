@@ -48,6 +48,9 @@ class CompositionsDaoWrapper(
 
     private val updateSubject = BehaviorSubject.createDefault(Constants.TRIGGER)
 
+    fun voiceUri(id: Long) = compositionsDao.voiceDocument(id)?.uri
+    fun voiceUris(ids: List<Long>) = ids.chunked(400).flatMap(compositionsDao::voiceDocuments)
+
     fun getCompositionObservable(id: Long, useFileName: Boolean): Observable<Composition> {
         val query = CompositionsDao.getCompositionQuery(useFileName)
         query.append(" WHERE id = ? LIMIT 1")
@@ -87,6 +90,7 @@ class CompositionsDaoWrapper(
     ): Observable<List<Composition>> {
         val query = CompositionsDao.getCompositionQuery(useFileName)
         query.append(CompositionsDao.getSearchWhereQuery(useFileName))
+        query.append(" AND (initialSource <> 4 OR EXISTS (SELECT 1 FROM voice_documents vd WHERE vd.audioId=compositions.id AND vd.uri IS NOT NULL))")
         query.append(getOrderQuery(order))
         val sqlQuery = SimpleSQLiteQuery(
             query.toString(),

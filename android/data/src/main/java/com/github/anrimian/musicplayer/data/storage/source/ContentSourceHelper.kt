@@ -19,6 +19,9 @@ open class ContentSourceHelper(
         }
     }
 
+    fun identityUri(source: CompositionContentSource): Uri =
+        if (source is StorageCompositionSource) source.identityUri else createUri(source)
+
     open fun getAsFile(source: CompositionContentSource): File {
         return when(source) {
             is StorageCompositionSource -> {

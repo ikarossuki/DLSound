@@ -15,7 +15,7 @@ internal object ReleaseChannel {
         return numbers.map { it.toInt() }
     }
 
-    fun check(installed: String): JSONObject {
+    fun check(installed: String): UpdateResult {
         val connection = URL(endpoint).openConnection() as HttpsURLConnection
         try {
             connection.connectTimeout = 7000
@@ -23,7 +23,7 @@ internal object ReleaseChannel {
             connection.setRequestProperty("Accept", "application/vnd.github+json")
             connection.setRequestProperty("User-Agent", "DL-Sound/$installed")
             if (connection.responseCode == 404) {
-                return JSONObject().put("available", false).put("message", "GitHub 暂未提供公开发行版。")
+                return UpdateResult(false, "GitHub 暂未提供公开发行版。")
             }
             if (connection.responseCode != 200) throw IOException("GitHub 返回 ${connection.responseCode}")
             val release = connection.inputStream.bufferedReader().use { JSONObject(it.readText()) }
@@ -32,7 +32,7 @@ internal object ReleaseChannel {
             val newest = parts(tag)
             val difference = current.indices.firstOrNull { newest[it] != current[it] }
             val available = difference != null && newest[difference] > current[difference]
-            return JSONObject().put("available", available).put("message",
+            return UpdateResult(available,
                 if (available) "发现新版本 $tag" else "当前已是最新版本（$installed）。")
         } finally {
             connection.disconnect()

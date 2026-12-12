@@ -1,315 +1,232 @@
 package com.github.anrimian.musicplayer.ui.v12
 
-import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.os.Bundle
+import android.view.WindowManager
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import android.util.LruCache
-import android.view.Gravity
-import android.view.View
-import android.widget.*
-import androidx.lifecycle.lifecycleScope
-import androidx.recyclerview.widget.LinearLayoutManager
-import androidx.recyclerview.widget.RecyclerView
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.lazy.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.SaveableStateHolder
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.unit.*
 import com.github.anrimian.musicplayer.R
-import kotlinx.coroutines.launch
-import org.json.JSONArray
-import org.json.JSONObject
+import com.github.anrimian.musicplayer.ui.learning.LearningState
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 
-internal data class NativePage(val name:String,val key:String="")
-internal class NativePlayerScreen(host:PlayerV12Activity,val root:LinearLayout,saved:Bundle?) : NativeWidgets(host) {
-    val state get()=host.state
-    val prefs get()=state.optJSONObject("prefs") ?: JSONObject()
-    val transport get()=host.transport
-    val current get()=transport.current?.metadata
+private val inSheet=compositionLocalOf { false }
+internal data class Options(val title:String,val options:List<String>,val selected:Int?,val pick:(Int)->Unit)
+
+internal class NativePlayerScreen(val host: PlayerV12Activity,saved: Bundle?) {
+    private val restored=saved?.getStringArrayList("native.names").orEmpty().mapIndexedNotNull { i,name ->
+        Page.entries.find { it.name.equals(name,true) }?.let { Destination(it,saved?.getStringArrayList("native.keys")?.getOrNull(i).orEmpty()) }
+    }
+    init {
+        host.uiModel.restoreNavigation(if(restored.isNotEmpty() && !restored.first().page.sheet) PlayerNavigation(restored)
+            else PlayerNavigation.start(host.isExternal,host.isFolderPlayer,host.restoresExternal))
+    }
+    val route get()=host.uiModel.navigation.value.current
     val external get()=host.isExternal
     val folderPlayer get()=host.isFolderPlayer
-    val catalog get()=host.catalog
+    private lateinit var uiState: State<PlayerUiState>
+    private lateinit var playback: State<TransportState>
+    private lateinit var subtitleState: State<LearningState>
+    val state get()=uiState.value
+    val prefs get()=state.prefs
+    val catalog get()=state.library.catalog
+    val transport get()=playback.value
+    val learning get()=subtitleState.value
+    val current get()=transport.current
+    val sheet: Boolean @Composable get()=inSheet.current
+    private lateinit var pageHolder: SaveableStateHolder
+    lateinit var scrollHolder: SaveableStateHolder
+    private var options by mutableStateOf<(() -> Options)?>(null)
+    private val covers=object:LruCache<String,Bitmap>(8*1024*1024) { override fun sizeOf(key:String,value:Bitmap)=value.byteCount }
+    private val absent=LruCache<String,Boolean>(256)
+    private fun artworkKey(track:NativeAudio,size:Int,root:String,forWork:Boolean) =
+        "${track.id}:${track.coverRevision}:${state.library.artworkRevision}:$size:$forWork:$root:${track.folderCover}:${track.workCover}"
+    fun cachedArtwork(track:NativeAudio,size:Int,root:String,forWork:Boolean):Bitmap? =
+        covers.get(artworkKey(track,size,root,forWork))
+    suspend fun artwork(track:NativeAudio,size:Int,root:String,forWork:Boolean):Bitmap? {
+        val key=artworkKey(track,size,root,forWork)
+        covers.get(key)?.let { return it }
+        if(absent.get(key)==true) return null
+        val bitmap=host.artwork(track,size,root,forWork)
+        if(bitmap==null) absent.put(key,true) else covers.put(key,bitmap)
+        return bitmap
+    }
     val library=NativeLibrary(this,saved)
-    val player=NativePlayback(this,saved)
-    val settings=NativeSettings(this)
-    val dialogueSearch=NativeDialogueSearch(this,saved)
-    private val restoreReview=NativeRestoreReview(this,saved)
     val study=NativeStudy(this,saved)
     val works=NativeWorks(this,saved)
-    private val pages=mutableListOf<NativePage>()
-    val route get()=pages.last()
-    private val positions=mutableMapOf<String,Pair<Int,Int>>()
-    private var list:RecyclerView?=null
-    private var positionKey=""
-    lateinit var body:LinearLayout
-    private var sheet: android.app.Dialog? = null
-    private var sheetTitle: TextView? = null
-    private var renderedPage: NativePage? = null
-    private val sheetRoutes = setOf("queue", "practice", "track", "display")
-    private var pending=false
-    private var disposed=false
-    private val renderTask=Runnable { pending=false; if(!disposed) render() }
-    private var miniToggle:ImageButton?=null
-    private var miniProgress:ProgressBar?=null
-    private val covers=object:LruCache<String,Bitmap>(8*1024*1024){ override fun sizeOf(key:String,value:Bitmap)=value.byteCount }
-    private val missing=mutableSetOf<String>()
-    init {
-        val names=saved?.getStringArrayList("native.names").orEmpty()
-        val keys=saved?.getStringArrayList("native.keys").orEmpty()
-        names.forEachIndexed { i,n -> pages+=NativePage(n,keys.getOrElse(i){""}) }
-        if(pages.isEmpty()) {
-            pages+=NativePage(if(folderPlayer) "external" else if(external) "player" else "library")
-            if(host.restoresExternal) pages+=NativePage("player")
-        }
-        saved?.getBundle("native.scroll")?.let { values -> for(key in values.keySet()) values.getIntArray(key)?.let { positions[key]=it[0] to it[1] } }
-    }
+    val settings=NativeSettings(this)
+    var tab by mutableStateOf(PlayerTab.entries.find { it.name.equals(saved?.getString("native.tab"),true) }
+        ?: if(external) PlayerTab.Lyrics else PlayerTab.Cover)
     fun save(out:Bundle) {
-        rememberList()
-        out.putStringArrayList("native.names",ArrayList(pages.map { it.name }))
-        out.putStringArrayList("native.keys",ArrayList(pages.map { it.key }))
-        out.putBundle("native.scroll",Bundle().apply { positions.forEach { (key,pos)->putIntArray(key,intArrayOf(pos.first,pos.second)) } })
-        library.save(out); player.save(out); study.save(out); works.save(out)
-        dialogueSearch.save(out)
-        restoreReview.save(out)
+        out.putStringArrayList("native.names",ArrayList(host.uiModel.navigation.value.stack.map { it.page.name }))
+        out.putStringArrayList("native.keys",ArrayList(host.uiModel.navigation.value.stack.map { it.key }))
+        out.putString("native.tab",tab.name); library.save(out); study.save(out); works.save(out)
     }
-    fun act(name:String,vararg data:Pair<String,Any?>) = host.action(name,json(*data))
-    fun pref(key:String,value:Any) = act("pref","key" to key,"value" to value)
-    fun go(name:String,key:String="") {
-        val page=NativePage(name,key)
-        if(route!=page) { pages+=page; render() }
+    fun go(page:Page,key:String="") {
+        val destination = Destination(page,key)
+        if (page in setOf(Page.LyricSearch,Page.RestoreTrack) && route != destination && ::pageHolder.isInitialized)
+            pageHolder.removeState(page.name+key)
+        host.uiModel.go(destination)
     }
     fun back():Boolean {
-        if(pages.size>1) { pages.removeAt(pages.lastIndex); render(); return true }
-        if(route.name=="external" && state.optBoolean("folderCanGoUp")) { act("folderUp"); return true }
-        return route.name=="library" && library.back()
+        if(host.uiModel.pop()) return true
+        if(route.page==Page.External && host.learning.canGoUp) { host.folderUp();return true }
+        return route.page==Page.Library && library.back()
     }
-    fun openPlayer(tab: String = "cover") {
-        val tabChanged = player.tab != tab
-        player.tab = tab
-        if (route.name != "player") go("player") else if (tabChanged) schedule()
-    }
-    fun returnToLyrics() {
-        while (pages.size > 1 && route.name != "player") pages.removeAt(pages.lastIndex)
-        player.tab = "lyrics"
-        if (route.name == "player") render() else go("player")
-    }
-    fun play(tracks:List<JSONObject>,index:Int=0,at:Long?=null) {
-        if(index !in tracks.indices) return
-        host.playTracks(tracks.map { it.getLong("id") },index,at){openPlayer()}
-    }
-    private var miniTitle:TextView?=null
-    private var miniArtist:TextView?=null
-    private var miniCover:ImageView?=null
-    private var miniOpen:View?=null
-    fun transportTick() { if(!disposed) { player.tick(); study.tick(); updateMini() } }
-    fun queueChanged(changedTrack:Boolean) {
-        if(disposed) return
-        if(route.name=="queue") { library.updateQueue(); return }
-        if(route.name=="library") library.updateActive()
-        if(changedTrack && route.name in setOf("player","track","practice","lyricSearch")) schedule()
-        val track=transport.current
-        val canMini=route.name !in pagesWithoutMini && (!external || route.name=="external")
-        if(canMini && (track!=null)!=(miniOpen!=null)) { schedule();return }
-        if(changedTrack && canMini && track!=null) {
-            miniTitle?.text=track.title;miniArtist?.text=track.artist;miniOpen?.contentDescription=track.title+"，"+track.artist
-            miniCover?.let { cover(it,track.metadata,96) }
+    fun openPlayer(next:PlayerTab=PlayerTab.Cover){tab=next;go(Page.Player)}
+    fun returnToLyrics(){tab=PlayerTab.Lyrics;host.uiModel.returnToLyrics()}
+    fun select(section:Section) { library.select(section);host.uiModel.libraryRoot() }
+    fun layoutChanged(mode: LayoutMode) {
+        val section = library.section
+        if (mode.visible(section) != section || host.uiModel.navigation.value.stack.any { it.page == Page.Works }) {
+            select(mode.visible(null))
         }
-        transportTick()
     }
-    fun changed(keys:Set<String>) {
-        if(disposed) return
-        if("browserRevision" in keys) library.restoreBrowser()
-        if(keys.any { it in setOf("time","duration","playing","listenRange","sleep") }) {
-            player.tick(); study.tick(); updateMini()
-        }
-        val structural=keys-anyClock
-        if (structural.isEmpty()) return
-        val chrome = structural.any { it in setOf("prefs", "systemDark", "fontScale") }
-        if (!chrome) when (route.name) {
-            "queue" -> return
-            "lyricSearch" -> if ("document" !in structural) return
-            "restoreReview", "restoreTrack" -> if (host.restoreSession != null || structural.none { it in setOf("tracks", "libraryLoading", "sourceError") }) return
-            "player" -> if (structural.none { it in playerFields }) return
-            "library" -> {
-                if (library.section == "me") {
-                    if (structural.none { it in setOf("studyRevision", "appVersion") }) return
-                } else {
-                    if (structural.none { it in libraryFields }) return
-                    if (library.searching && "browserRevision" !in structural) {
-                        library.updateResults()
-                        return
+    fun play(tracks:List<NativeAudio>,index:Int=0,at:Long?=null) {
+        if(index in tracks.indices) host.playTracks(tracks.map { it.id.toLong() },index,at){openPlayer()}
+    }
+    fun choose(title:String,labels:List<String>,selected:Int,run:(Int)->Unit) { choose { Options(title,labels,selected,run) } }
+    fun choose(content: () -> Options) { options = content }
+    fun menu(title:String,items:List<Pair<String,()->Unit>>) { choose { Options(title,items.map { it.first },null){items[it].second()} } }
+    fun confirm(title:String,detail:String,run:()->Unit) {
+        MaterialAlertDialogBuilder(host.dialogContext()).setTitle(title).setMessage(detail)
+            .setPositiveButton("确认"){_,_->run()}.setNegativeButton("取消",null).show()
+    }
+    fun input(title:String,value:String,commit:(String)->Boolean) {
+        val field=android.widget.EditText(host.dialogContext()).apply { setSingleLine();setText(value);selectAll();hint=title }
+        val dialog=MaterialAlertDialogBuilder(host.dialogContext()).setTitle(title).setView(field).setNegativeButton("取消",null).setPositiveButton("保存",null).create()
+        dialog.setOnShowListener { dialog.getButton(-1).setOnClickListener {
+            val name=field.text.toString().trim()
+            if(name.isEmpty()) field.error="请填写名称" else if(commit(name)) dialog.dismiss()
+        } };dialog.show()
+    }
+
+    @Composable fun Content() {
+        val navigation by host.uiModel.navigation.collectAsState()
+        uiState=host.uiModel.state.collectAsState();playback=host.uiModel.transport.collectAsState();subtitleState=host.learningFlow.collectAsState()
+        LyricsWindowFlag(prefs.keepScreenOn, navigation.current.page, tab, transport.playing)
+        scrollHolder=rememberSaveableStateHolder()
+        val dark=prefs.theme.dark(state.environment.systemDark)
+        val colors=if(dark) darkColorScheme(primary=Color(0xff46d994),surface=Color(0xff151719),onSurface=Color(0xffedf0f2),
+            onSurfaceVariant=Color(0xffa0a7ad),outlineVariant=Color(0xff2c3034),error=Color(0xfff59199)) else lightColorScheme(primary=Color(0xff00884e),
+            surface=Color.White,onSurface=Color(0xff202427),onSurfaceVariant=Color(0xff656c72),outlineVariant=Color(0xffe9ebed),error=Color(0xffbf303b))
+        pageHolder=rememberSaveableStateHolder()
+        MaterialTheme(colorScheme=colors) {
+            val base=navigation.base
+            Column(Modifier.fillMaxSize().background(paper).windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
+                Column(Modifier.fillMaxWidth().weight(1f)) {
+                    pageHolder.SaveableStateProvider(base.page.name+base.key) { Draw(base) }
+                }
+                if(current!=null && (base.page==Page.External || !external && base.page !in setOf(Page.Player,Page.LyricSearch,Page.RestoreReview,Page.RestoreTrack))) Mini()
+                if(!external && base.page in profilePages) Navigation()
+            }
+            val visible=navigation.current
+            if(visible.page.sheet) Sheet({back()}) {
+                CompositionLocalProvider(inSheet provides true) { pageHolder.SaveableStateProvider(visible.page.name+visible.key){ Draw(visible) } }
+            }
+            settings.SleepDialog()
+            options?.invoke()?.let { o -> Sheet({options=null}) {
+                Row(verticalAlignment=Alignment.CenterVertically){ Label(o.title,17,bold=true,modifier=Modifier.weight(1f));Tool(R.drawable.dls_close,"关闭面板"){options=null} }
+                LazyColumn {
+                    itemsIndexed(o.options) { index,title ->
+                        Row(Modifier.fillMaxWidth()
+                            .semantics { contentDescription=title; if(o.selected!=null) selected=index==o.selected }
+                            .clickable { options=null; o.pick(index) }
+                            .heightIn(min=48.dp).padding(horizontal=12.dp),verticalAlignment=Alignment.CenterVertically) {
+                            val icon = when (title) {
+                                "作品库" -> R.drawable.dls_library
+                                "手选音频文件夹" -> R.drawable.dls_folder
+                                "加入歌单", "加入播放队列" -> R.drawable.dls_queue
+                                "收藏音轨", "取消收藏" -> R.drawable.dls_heart
+                                "本曲字幕" -> R.drawable.dls_book
+                                else -> null
+                            }
+                            if (icon!=null && o.selected==null) { Glyph(icon,17); Spacer(Modifier.width(10.dp)) }
+                            Label(title,14,modifier=Modifier.weight(1f))
+                            if (o.selected!=null) {
+                                val circle=RoundedCornerShape(50)
+                                Spacer(Modifier.size(16.dp).background(if(index==o.selected) green else paper,circle)
+                                    .border(1.dp,if(index==o.selected) green else muted,circle))
+                            }
+                        }
                     }
                 }
+            } }
+        }
+    }
+    @Composable private fun LyricsWindowFlag(enabled: Boolean, page: Page, tab: PlayerTab, playing: Boolean) {
+        DisposableEffect(enabled, page, tab, playing) {
+            val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+            fun update() {
+                val resumed = host.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                if (keepLyricsScreenOn(enabled, page, tab, playing, resumed)) host.window.addFlags(flag)
+                else host.window.clearFlags(flag)
             }
-            "external" -> if (structural.none { it.startsWith("folder") }) return
-        }
-        schedule()
-    }
-    fun schedule() { if(!pending && !disposed) { pending=true; root.post(renderTask) } }
-    fun dispose() { disposed=true; dialogueSearch.detach(); dismissSheet(); root.removeCallbacks(renderTask); covers.evictAll() }
-    private fun rememberList() {
-        val manager=list?.layoutManager as? LinearLayoutManager ?: return
-        val first=manager.findFirstVisibleItemPosition()
-        if(first>=0 && positionKey.isNotEmpty()) positions[positionKey]=first to (manager.findViewByPosition(first)?.top ?: 0)
-    }
-    fun render() {
-        if(disposed) return
-        root.removeCallbacks(renderTask); pending=false
-        dialogueSearch.detach()
-        if (route.name in sheetRoutes && pages.size > 1) {
-            renderSheet()
-            return
-        }
-        dismissSheet()
-        renderedPage = route
-        rememberList(); list=null; player.clearViews(); study.clearViews(); miniProgress=null; miniToggle=null; miniTitle=null;miniArtist=null;miniCover=null;miniOpen=null;library.clearViews()
-        root.removeAllViews(); root.setBackgroundColor(paper)
-        body=column(); root.addView(body,lp(-1,0,1f))
-        when(route.name) {
-            "library" -> library.show()
-            "external" -> library.external()
-            "player" -> player.show()
-            "lyricSearch" -> dialogueSearch.show()
-            "restoreReview", "restoreTrack" -> restoreReview.show()
-            "queue" -> library.showQueue()
-            "works","work" -> works.show()
-            "practice","marks" -> study.show()
-            else -> settings.show(route.name)
-        }
-        if(route.name !in pagesWithoutMini && !external && current!=null) mini()
-        if(route.name=="external" && current!=null) mini()
-        if(!external && (route.name=="library" || route.name in profilePages)) navigation()
-    }
-    private fun dismissSheet() {
-        sheet?.apply { setOnDismissListener(null); dismiss() }
-        sheet = null
-        sheetTitle = null
-    }
-
-    private fun renderSheet() {
-        val page = route
-        if (root.childCount == 0 || renderedPage != pages.lastOrNull { it.name !in sheetRoutes }) {
-            pages.removeAt(pages.lastIndex)
-            render()
-            pages.add(page)
-        }
-        rememberList()
-        list = null
-        val panel = sheetPanel()
-        val dialog = sheet ?: sheetDialog(panel).also { sheet = it }
-        if (dialog.isShowing) setSheetContent(dialog, panel)
-        body = panel
-        when (page.name) {
-            "queue" -> library.showQueue()
-            "practice" -> study.show()
-            else -> settings.show(page.name)
-        }
-        dialog.setOnDismissListener {
-            if (!disposed && sheet === dialog && route == page) {
-                sheet = null
-                back()
+            val observer = LifecycleEventObserver { _, _ -> update() }
+            host.lifecycle.addObserver(observer)
+            update()
+            onDispose {
+                host.lifecycle.removeObserver(observer)
+                host.window.clearFlags(flag)
             }
         }
-        if (!dialog.isShowing) dialog.show()
     }
 
-    fun header(title: String, backLabel: String? = null): LinearLayout {
-        if (route.name in sheetRoutes && sheet != null) {
-            sheetTitle = sheetHeading(body, title, backLabel ?: "关闭面板") { back() }
-            return sheetTitle!!.parent as LinearLayout
-        }
-        val top = bar().apply { minimumHeight = dp(48); setPadding(dp(8), 0, dp(8), 0) }
-        if (backLabel != null) top.addView(icon(R.drawable.dls_back, backLabel) { if (!back()) host.finish() }, lp(44, 46))
-        top.addView(label(title, if (backLabel == null) 19 else 17, bold = true).apply {
-            typeface = android.graphics.Typeface.create("sans-serif", android.graphics.Typeface.BOLD)
-            oneLine(); setPadding(dp(if (backLabel == null) 8 else 0), 0, 0, 0)
-        }, lp(0, -2, 1f))
-        body.addView(top, lp())
-        return top
-    }
-    fun tool(top:LinearLayout,id:Int,title:String,click:()->Unit) { top.addView(icon(id,title,click),lp(44,46)) }
-    fun textBlock(parent:LinearLayout,text:String,size:Int=14) {
-        parent.addView(label(text,size,muted).apply { setPadding(dp(16),dp(10),dp(16),dp(10)) },lp())
-    }
-    fun scrolling():LinearLayout {
-        val view=ScrollView(host).apply { isFillViewport=false }
-        body.addView(view,lp(-1,0,1f)); val content=column(); view.addView(content); return content
-    }
-    fun rows(items:List<NativeRow>,key:String=route.name+route.key):Pair<RecyclerView,NativeRows> {
-        val rv=RecyclerView(host); val adapter=NativeRows(this); val lm=LinearLayoutManager(host)
-        rv.layoutManager=lm; rv.adapter=adapter; rv.itemAnimator=null; adapter.replace(items)
-        val inset = if (route.name in sheetRoutes) 2 else 16
-        rv.setPadding(dp(inset), if (key.startsWith("profile/")) dp(8) else 0, dp(inset), 0)
-        rv.clipToPadding = false
-        body.addView(rv,lp(-1,0,1f)); list=rv; positionKey=key
-        positions[key]?.let { lm.scrollToPositionWithOffset(it.first,it.second) }
-        return rv to adapter
-    }
-    fun resetPosition(key:String) { positions.remove(key); if(positionKey==key) list=null }
-    fun cover(view:ImageView,track:JSONObject,size:Int) {
-        val key=track.text("id")+":"+track.text("coverRevision")+":"+size
-        view.tag=key
-        view.background = shape(secondary, if (size > 200) 8 else 5)
-        view.clipToOutline = true
-        view.setImageResource(R.drawable.dls_record_cover)
-        view.scaleType=ImageView.ScaleType.CENTER_CROP
-        view.contentDescription=null
-        covers.get(key)?.let { view.setImageBitmap(it); return }
-        if(key in missing) return
-        host.lifecycleScope.launch {
-            val bitmap=host.artwork(track,size)
-            if(bitmap!=null) { covers.put(key,bitmap); if(view.tag==key) view.setImageBitmap(bitmap) }
-            else missing+=key
+    @Composable private fun Draw(dest:Destination) {
+        when(dest.page) {
+            Page.VoiceRoots -> works.Roots()
+            Page.Library -> library.Show()
+            Page.External -> library.External()
+            Page.Queue -> library.Queue()
+            Page.Player -> Player()
+            Page.Practice,Page.Marks -> study.Show(dest.page)
+            Page.Works,Page.Work -> works.Show(dest)
+            Page.LyricSearch -> DialogueSearchPage(dest.key)
+            Page.RestoreReview,Page.RestoreTrack -> RestorePage(dest)
+            else -> settings.Show(dest)
         }
     }
-    private fun mini() {
+    @Composable private fun Mini() {
         val t=current ?: return
-        miniProgress=ProgressBar(host,null,android.R.attr.progressBarStyleHorizontal).apply {
-            max=1000; progressTintList=ColorStateList.valueOf(green)
-            progressBackgroundTintList=ColorStateList.valueOf(line); root.addView(this,lp(-1,2))
-        }
-        val band=bar().apply { setPadding(dp(16),0,dp(8),0) }
-        val content=bar()
-        val image=ImageView(host); miniCover=image;miniOpen=content; cover(image,t,96); content.addView(image,lp(34,34))
-        val copy=column().apply { setPadding(dp(10),0,0,0); addView(label(t.text("title"),13,bold=true).apply { oneLine();miniTitle=this })
-            addView(label(t.text("artist"),11,muted).apply { oneLine();setPadding(0,dp(2),0,0);miniArtist=this }) }
-        content.addView(copy,lp(0,-2,1f)); content.contentDescription=t.text("title")+"，"+t.text("artist")
-        click(content){openPlayer(if(external) "lyrics" else "cover")}; band.addView(content,lp(0,54,1f))
-        miniToggle=icon(R.drawable.dls_play,"播放"){host.togglePlayback()}.also { band.addView(it,lp(44,46)) }
-        if(folderPlayer) tool(band,R.drawable.dls_next,"下一首"){host.skipTrack(false)}
-        else tool(band,R.drawable.dls_queue,"打开播放队列"){go("queue")}
-        root.addView(band,lp()); updateMini()
-    }
-    private var lastMiniPlaying:Boolean?=null
-    private fun updateMini() {
-        val playing=transport.playing
-        miniToggle?.let {
-            if(lastMiniPlaying!=playing || it.tag==null) {
-                it.setImageResource(if(playing) R.drawable.dls_pause else R.drawable.dls_play)
-                it.contentDescription=if(playing) "暂停" else "播放"; it.tag=playing; lastMiniPlaying=playing
+        Progress()
+        Row(Modifier.fillMaxWidth().heightIn(min=54.dp).padding(start=16.dp,end=8.dp),verticalAlignment=Alignment.CenterVertically) {
+            Row(Modifier.weight(1f)
+                .semantics { contentDescription=t.title+"，"+t.artist }
+                .clickable { openPlayer(if(external) PlayerTab.Lyrics else PlayerTab.Cover) },verticalAlignment=Alignment.CenterVertically) {
+                Cover(t,96,Modifier.size(34.dp));Column(Modifier.padding(start=10.dp)) { Label(t.title,13,bold=true,lines=1);Label(t.artist,11,muted,lines=1) }
             }
+            Tool(if(transport.playing) R.drawable.dls_pause else R.drawable.dls_play,if(transport.playing) "暂停" else "播放",run=host::togglePlayback)
+            if(folderPlayer) Tool(R.drawable.dls_next,"下一首"){host.skipTrack(false)} else Tool(R.drawable.dls_queue,"打开播放队列"){go(Page.Queue)}
         }
-        miniProgress?.progress=((transport.position*1000)/transport.duration.coerceAtLeast(1)).toInt()
     }
-    fun selectSection(id:String) {
-        pages.clear(); pages+=NativePage("library")
-        library.select(id); render()
+    @Composable private fun Progress(){
+        val ms by host.uiModel.position.collectAsState()
+        Box(Modifier.fillMaxWidth().height(2.dp).background(line)){ Spacer(Modifier.fillMaxHeight().fillMaxWidth((ms.toFloat()/transport.duration.coerceAtLeast(1)).coerceIn(0f,1f)).background(green)) }
     }
-    private fun navigation() {
-        divider(root)
-        val nav=bar()
-        for((id,title,symbol) in sections) {
-            val selected=library.section==id
-            val tab=column().apply { gravity=Gravity.CENTER; contentDescription=title; isSelected=selected }
-            val image=ImageView(host).apply { setImageResource(symbol); imageTintList=ColorStateList.valueOf(if(selected) green else muted) }
-            tab.addView(image,lp(21,21)); tab.addView(label(title,11,if(selected) green else muted).apply { gravity=Gravity.CENTER; setPadding(0,dp(2),0,0) })
-            click(tab){ selectSection(id) }; nav.addView(tab,lp(0,50,1f))
-        }
-        root.addView(nav,lp())
+    @Composable private fun Navigation() {
+        HorizontalDivider(color=line,thickness=Dp.Hairline)
+        Row { prefs.layoutMode.sections.forEach { section ->
+            val selected=library.section==section
+            Column(Modifier.weight(1f).heightIn(min=50.dp).semantics {
+                contentDescription=section.title;this.selected=selected
+            }.clickable { select(section) },horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.Center) {
+                Glyph(section.icon,21,if(selected) green else muted);Label(section.title,11,if(selected) green else muted)
+            }
+        } }
     }
-    companion object {
-        private val pagesWithoutMini=setOf("player","queue","practice","lyricSearch","restoreReview","restoreTrack")
-        val sections=listOf(Triple("folders","文件夹",R.drawable.dls_folder),Triple("albums","专辑",R.drawable.dls_disc),
-            Triple("artists","音乐人",R.drawable.dls_headphones),Triple("playlists","歌单",R.drawable.dls_queue),
-            Triple("me","我的",R.drawable.dls_person))
-        private val profilePages=setOf("settings","about","playback","subtitles","appearance","files","marks","licenses","notices","license")
-        private val playerFields = setOf("cues", "subtitleStatus", "subtitleName", "readingBusy", "readingFailed", "offset", "audioState")
-        private val libraryFields = setOf("tracks", "playlists", "favorites", "mediaPermission", "libraryLoading", "sourceError", "browserRevision")
-        private val anyClock=setOf("time","duration","playing","loading","sleep","listenRange")
-    }
+    companion object { private val profilePages=setOf(Page.Library,Page.Settings,Page.About,Page.Playback,Page.Subtitles,
+        Page.Appearance,Page.Files,Page.VoiceRoots,Page.Marks,Page.Licenses,Page.Notices,Page.License) }
 }

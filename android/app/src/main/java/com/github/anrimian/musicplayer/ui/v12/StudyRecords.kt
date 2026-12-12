@@ -33,8 +33,11 @@ internal class StudyRecords(context: Context) {
         while (parent.startsWith("/")) {
             if (prefs.contains("works/$parent")) return null
             val name = parent.substringAfterLast('/')
-            if (rj.containsMatchIn(name)) return JSONObject().put("key",parent).put("name",name)
-                .put("actor","").put("circle","").put("version","")
+            if (rj.containsMatchIn(name)) {
+                val work=VoiceWorks.work(parent)
+                return JSONObject().put("key",parent).put("name",work.name)
+                    .put("actor",work.actor).put("circle",work.circle).put("version","")
+            }
             parent = parent.substringBeforeLast('/', "")
         }
         return null

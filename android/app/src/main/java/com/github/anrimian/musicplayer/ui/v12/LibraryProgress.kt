@@ -9,7 +9,7 @@ import kotlin.math.abs
 
 /** Paths distinguish alternate editions whose audio has the same name, size and duration. */
 internal class LibraryProgress(private val store: LearningStore, private val dao: CompositionsDao,
-                               private val tracks: Map<Long, JSONObject>) {
+                               private val tracks: Map<Long, JSONObject>, private val aliases: Map<Long,Long> = emptyMap()) {
     data class Record(val path: String, val size: Long, val duration: Long, val position: Long,
                       val heard: Long, val root: String, val duplicate: Boolean) {
         fun json() = JSONObject().put("path", path).put("size", size).put("duration", duration)
@@ -41,12 +41,12 @@ internal class LibraryProgress(private val store: LearningStore, private val dao
         val known = works().values.toSet()
         val records = read(store.pendingProgress).toMutableList()
         for (entry in dao.filePositions() + listOfNotNull(live)) {
-            val track = tracks[entry.audioId] ?: continue
+            val track = tracks[aliases[entry.audioId] ?: entry.audioId] ?: continue
             val path = path(track)
             val size = track.getLong("size")
             val key = track.getString("fileName") to size
             records += Record(path, size, track.getLong("duration"), entry.trackPosition.coerceAtLeast(0),
-                entry.lastHeard, workRoot(path, known), candidates.getValue(key).size > 1)
+                entry.lastHeard, workRoot(path, known + listOfNotNull(track.optString("voiceWork").takeIf(String::isNotBlank))), candidates.getValue(key).size > 1)
         }
         return JSONArray(newest(records).map(Record::json))
     }

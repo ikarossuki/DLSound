@@ -29,6 +29,7 @@ import com.github.anrimian.musicplayer.data.database.entities.playlist.PlaylistE
     entities = [
         PlayQueueEntity::class,
         CompositionEntity::class,
+        com.github.anrimian.musicplayer.data.database.entities.composition.VoiceDocument::class,
         PlaylistEntity::class,
         PlaylistEntryEntity::class,
         ArtistEntity::class,
@@ -40,7 +41,7 @@ import com.github.anrimian.musicplayer.data.database.entities.playlist.PlaylistE
         FilePositionEntity::class,
         TrackPositionEntity::class
     ],
-    version = 22
+    version = 23
 )
 @TypeConverters(
     DateConverter::class,

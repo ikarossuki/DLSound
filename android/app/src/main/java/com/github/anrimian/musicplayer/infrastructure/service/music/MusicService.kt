@@ -95,6 +95,7 @@ class MusicService : Service() {
     override fun onBind(intent: Intent) = LocalBinder()
 
     override fun onDestroy() {
+        Components.getAppComponent().sleepTimerInteractor().onServiceDestroyed(playerInteractor().isPlaying())
         super.onDestroy()
         Components.getAppComponent().mediaSessionHandler().dispatchServiceDestroyed()
         serviceDisposable.dispose()

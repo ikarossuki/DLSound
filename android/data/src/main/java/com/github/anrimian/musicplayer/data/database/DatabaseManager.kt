@@ -38,7 +38,8 @@ class DatabaseManager(
                 Migrations.getMigration18_19(context, systemAudioCatalogProvider),
                 Migrations.MIGRATION_19_20,
                 Migrations.MIGRATION_20_21,
-                Migrations.MIGRATION_21_22
+                Migrations.MIGRATION_21_22,
+                Migrations.MIGRATION_22_23
             )
             .build()
     }

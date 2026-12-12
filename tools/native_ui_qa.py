@@ -110,6 +110,11 @@ class Device:
             nodes = [n for n in self.snapshot() if n.get("package") == self.package]
             found = [n for n in nodes if value in [n.get(k) for k in keys] and
                      (role is None or n.get("class") == role)]
+            # Compose can expose an editable field's accessible name on its child node.
+            # Keep targeting the real field so focus and ACTION_SET_TEXT still apply.
+            if not found and role == "android.widget.EditText" and "desc" in keys:
+                found = [n for n in nodes if n.get("class") == role and
+                         any(child.get("desc") == value for child in n.iter("node"))]
             if len(found) == 1:
                 return found[0]
             if len(found) > 1:

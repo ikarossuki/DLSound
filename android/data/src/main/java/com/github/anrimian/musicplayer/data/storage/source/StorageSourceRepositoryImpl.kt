@@ -1,5 +1,6 @@
 package com.github.anrimian.musicplayer.data.storage.source
 
+import android.net.Uri
 import com.github.anrimian.musicplayer.data.database.dao.compositions.CompositionsDaoWrapper
 import com.github.anrimian.musicplayer.data.models.composition.file.StorageCompositionSource
 import com.github.anrimian.musicplayer.data.models.composition.source.ExternalCompositionSource
@@ -38,6 +39,10 @@ class StorageSourceRepositoryImpl(
             for ((id, storageId) in storageIds) {
                 result[id] = StorageCompositionSource(systemAudioCatalogProvider.getCompositionUri(storageId))
             }
+            for (doc in compositionsDao.voiceUris(compositionIds)) {
+                val uri = Uri.parse(doc.uri)
+                result[doc.audioId] = StorageCompositionSource(uri,(result[doc.audioId] as? StorageCompositionSource)?.uri ?: uri)
+            }
             result as Map<Long, CompositionContentSource>
         }.subscribeOn(scheduler)
     }
@@ -59,12 +64,15 @@ class StorageSourceRepositoryImpl(
     }
 
     override fun getCompositionUri(compositionId: Long): String {
-        val storageId = compositionsDao.requireStorageId(compositionId)
-        return systemAudioCatalogProvider.getCompositionUri(storageId).toString()
+        return (getStorageCompositionSource(compositionId).blockingGet() as? StorageCompositionSource)?.uri?.toString()
+            ?: throw IllegalStateException("Audio file is unavailable")
     }
 
     private fun getStorageCompositionSource(compositionId: Long): Maybe<CompositionContentSource> {
-        return compositionsDao.selectStorageId(compositionId)
-            .map { id -> StorageCompositionSource(systemAudioCatalogProvider.getCompositionUri(id)) }
+        return Maybe.fromCallable {
+            val media = compositionsDao.getStorageId(compositionId)?.let(systemAudioCatalogProvider::getCompositionUri)
+            val uri = compositionsDao.voiceUri(compositionId)?.let(Uri::parse) ?: media
+            uri?.let { StorageCompositionSource(it, media ?: it) }
+        }
     }
 }

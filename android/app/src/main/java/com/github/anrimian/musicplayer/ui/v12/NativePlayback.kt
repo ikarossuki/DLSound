@@ -1,243 +1,191 @@
 package com.github.anrimian.musicplayer.ui.v12
 
-import android.content.Context
-import android.content.res.ColorStateList
-import android.graphics.Color
-import android.os.Bundle
-import android.view.Gravity
-import android.view.MotionEvent
-import android.view.View
-import android.widget.*
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.unit.*
+import androidx.compose.ui.viewinterop.AndroidView
 import com.github.anrimian.musicplayer.R
 import com.github.anrimian.musicplayer.ui.learning.CueKind
 import com.github.anrimian.musicplayer.ui.learning.RenderedCue
-import kotlin.math.abs
+import com.github.anrimian.musicplayer.ui.learning.SubtitleMode
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.launch
 
-internal class NativePlayback(private val ui:NativePlayerScreen,saved:Bundle?) {
-    var tab = saved?.getString("native.tab") ?: if(ui.external) "lyrics" else "cover"
-    private val tabs=listOf("info","cover","lyrics")
-    private var seek:SeekBar?=null
-    private var elapsed:TextView?=null
-    private var durationLabel:TextView?=null
-    private var toggle:ImageButton?=null
-    private var practice:TextView?=null
-    private var lyrics:NativeLyrics?=null
-    private var scene:TextView?=null
-    private var scenes:List<RenderedCue> = emptyList()
-    private var dragging=false
-    fun save(out:Bundle){out.putString("native.tab",tab)}
-    fun clearViews(){seek=null; elapsed=null; durationLabel=null; toggle=null; practice=null; lyrics=null; scene=null; dragging=false}
-    private fun change(next:String){if(next!=tab){tab=next;ui.render()}}
-    fun show()=with(ui) {
-        val track=transport.current
-        val top=bar().apply { setPadding(dp(8),0,dp(8),0) }
-        tool(top,R.drawable.dls_down,if(folderPlayer) "返回音频文件夹" else if(external) "返回文件管理器" else "收起播放器，返回曲库"){ if(!back()) host.finish() }
-        top.addView(label(track?.title ?: "暂无播放",15,bold=true).apply { oneLine();gravity=Gravity.CENTER },lp(0,48,1f))
-        tool(top,R.drawable.dls_more,"音轨操作") {
-            if(track==null) return@tool
-            if(external) go("track") else menu(track.title,listOf("本曲字幕" to {go("track")},
-                library.favoriteTitle(track.metadata) to {act("favorite","id" to track.id)},"加入歌单" to {library.addToPlaylist(track.metadata)}))
+@Composable internal fun NativePlayerScreen.Player() {
+    val track=current
+    val tabs=PlayerTab.entries
+    val pager=rememberPagerState(initialPage=tab.ordinal) { tabs.size }
+    val scope=rememberCoroutineScope()
+    LaunchedEffect(tab){ if(pager.currentPage!=tab.ordinal) pager.scrollToPage(tab.ordinal) }
+    LaunchedEffect(pager) {
+        snapshotFlow { pager.settledPage }.drop(1).collect { tab = tabs[it] }
+    }
+    Row(Modifier.fillMaxWidth().heightIn(min=48.dp).padding(horizontal=8.dp),verticalAlignment=Alignment.CenterVertically){
+        Tool(R.drawable.dls_down,if(folderPlayer) "返回音频文件夹" else if(external) "返回文件管理器" else "收起播放器，返回曲库"){if(!back()) host.finish()}
+        Box(Modifier.weight(1f),contentAlignment=Alignment.Center){Label(track?.title ?: "暂无播放",15,bold=true,lines=1)}
+        Tool(R.drawable.dls_more,"音轨操作"){
+            if(track!=null) { if(external) go(Page.Track) else menu(track.title,listOf("本曲字幕" to {go(Page.Track)},
+                library.favoriteTitle(track) to {host.favorite(track.id)},"加入歌单" to {library.addToPlaylist(track)})) }
         }
-        body.addView(top,lp())
-        val tools = bar().apply { setPadding(dp(8), 0, dp(8), 0) }
-        fun shortcut(text: String, description: String, selected: Boolean = false, action: () -> Unit) =
-            label(text, 13, if (selected) green else muted, selected).apply {
-                gravity = Gravity.CENTER; oneLine(); contentDescription = description; isSelected = selected
-                if (selected) paintFlags = paintFlags or android.graphics.Paint.UNDERLINE_TEXT_FLAG
-                click(this, action = action)
-            }
-        val left = bar()
-        left.addView(shortcut(settings.speedLabel(), "调整播放速度") { settings.speed() }, lp(0, 44, 1f))
-        if (!external) left.addView(icon(R.drawable.dls_clock, "睡眠定时") { settings.sleep() }, lp(0, 44, 1f))
-        else left.addView(Space(host), lp(0, 1, 1f))
-        tools.addView(left, lp(0, 48, 1f))
-        val middle = bar()
-        tabs.zip(listOf("简介", "封面", "歌词")).forEach { (key, name) ->
-            middle.addView(shortcut(name, name, key == tab) { change(key) }, lp(48, 48))
+    }
+    Row(Modifier.fillMaxWidth().heightIn(min=48.dp).padding(horizontal=8.dp),verticalAlignment=Alignment.CenterVertically){
+        Row(Modifier.weight(1f),verticalAlignment=Alignment.CenterVertically){
+            Box(Modifier.weight(1f).height(44.dp).semantics {contentDescription="调整播放速度"}.clickable { settings.speed() },contentAlignment=Alignment.Center){Label(settings.speedLabel(),13,muted,lines=1)}
+            if(!external) Tool(R.drawable.dls_clock,"睡眠定时",Modifier.weight(1f)){settings.sleep()} else Spacer(Modifier.weight(1f))
         }
-        tools.addView(middle)
-        val right = bar()
-        if (tab == "lyrics") {
-            val mode = prefs.text("language", "ja")
-            val cycle = FrameLayout(host).apply {
-                contentDescription = "字幕语言：" + settings.languageName()
-                click(this) {
-                    val choices = listOf("ja", "zh", "both"); pref("language", choices[(choices.indexOf(mode)+1)%3])
-                }
+        tabs.forEach { target -> Box(Modifier.size(48.dp)
+            .semantics { selected=target==tab }.clickable { scope.launch { pager.scrollToPage(target.ordinal) } },contentAlignment=Alignment.Center) {
+            Text(target.title,fontSize=13.sp,color=if(target==tab) green else muted,
+                textDecoration=if(target==tab) androidx.compose.ui.text.style.TextDecoration.Underline else null)
+        } }
+        Row(Modifier.weight(1f),verticalAlignment=Alignment.CenterVertically){
+            if(tab==PlayerTab.Lyrics) {
+                Box(Modifier.weight(1f).height(44.dp).semantics {contentDescription="字幕语言："+settings.languageName()}.clickable {
+                    val choices=listOf(SubtitleMode.JAPANESE,SubtitleMode.CHINESE,SubtitleMode.BILINGUAL);host.language(choices[(choices.indexOf(prefs.language)+1)%3])
+                },contentAlignment=Alignment.Center){Label(when(prefs.language){SubtitleMode.CHINESE->"中";SubtitleMode.BILINGUAL->"双";else->"日"},12,green,modifier=Modifier.background(green.copy(alpha=.08f),RoundedCornerShape(7.dp)).padding(6.dp))}
+                Tool(R.drawable.dls_sliders,"字幕显示",Modifier.weight(1f)){go(Page.Display)}
             }
-            val chip = label(mapOf("ja" to "日", "zh" to "中", "both" to "双")[mode] ?: "日", 12, green).apply {
-                gravity = Gravity.CENTER; background = shape(accentSurface, 7)
-            }
-            cycle.addView(chip, FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER))
-            right.addView(cycle, lp(0, 44, 1f))
-            right.addView(icon(R.drawable.dls_sliders, "字幕显示") { go("display") }, lp(0, 44, 1f))
         }
-        tools.addView(right, lp(0, 48, 1f))
-        body.addView(tools, lp())
-        val pager=SwipeBox(host) { step->change(tabs[(tabs.indexOf(tab)+step).coerceIn(0,2)]) }
-        body.addView(pager,lp(-1,0,1f))
-        val page=column()
-        pager.addView(page,FrameLayout.LayoutParams(-1,-1))
-        when(tab) {
-            "cover" -> {
-                val group=column().apply { gravity=Gravity.CENTER; setPadding(dp(24),dp(10),dp(24),dp(10)) }
-                page.gravity=Gravity.CENTER; page.addView(group,lp(-1,-1))
-                val image=ImageView(host)
-                if(track!=null) cover(image,track.metadata,850) else image.setImageResource(R.drawable.dls_record_cover)
-                val size=minOf(300,host.resources.configuration.screenWidthDp-60,(host.resources.configuration.screenHeightDp*.38).toInt()).coerceAtLeast(60)
-                group.addView(image,lp(size,size))
-                group.addView(label(track?.title ?: "还没有播放音轨",20,bold=true).apply {
-                    gravity=Gravity.CENTER;setPadding(0,dp(24),0,dp(6));maxLines=2 },lp())
-                group.addView(label(track?.artist.orEmpty(),13,muted).apply {gravity=Gravity.CENTER},lp())
-            }
-            "info" -> {
-                val scroll=ScrollView(host);page.addView(scroll);val copy=column();scroll.addView(copy)
-                copy.setPadding(dp(20), dp(20), dp(20), dp(16))
-                val identity = bar()
-                val image = ImageView(host)
-                if (track != null) cover(image, track.metadata, 192)
-                identity.addView(image, lp(64, 64))
-                val names = column().apply {
-                    setPadding(dp(14), 0, 0, 0)
-                    addView(label(track?.title ?: "暂无音轨", 17, bold=true))
-                    addView(label(track?.artist.orEmpty(), 12, muted).apply { setPadding(0,dp(4),0,0) })
+    }
+    Column(Modifier.fillMaxSize()){
+        HorizontalPager(pager,Modifier.weight(1f).fillMaxWidth()) { i->
+            when(tabs[i]){
+                PlayerTab.Lyrics->LyricsPage()
+                PlayerTab.Cover->Column(Modifier.fillMaxSize().padding(horizontal=24.dp,vertical=10.dp),verticalArrangement=Arrangement.Center,horizontalAlignment=Alignment.CenterHorizontally){
+                    val cfg=LocalConfiguration.current
+                    Cover(track,850,Modifier.size(minOf(300,cfg.screenWidthDp-60,(cfg.screenHeightDp*.38f).toInt()).coerceAtLeast(60).dp))
+                    Label(track?.title ?: "还没有播放音轨",20,bold=true,modifier=Modifier.padding(top=24.dp,bottom=6.dp),lines=2)
+                    Label(track?.artist.orEmpty(),13,muted)
                 }
-                identity.addView(names, lp(0,-2,1f)); copy.addView(identity)
-                copy.addView(label(track?.comment.orEmpty().ifEmpty { "本地音频" }, 14).apply { setPadding(0, dp(20), 0, dp(20)) })
-                for ((name, value) in listOf("专辑" to track?.album, "时长" to clock(transport.duration),
-                    "来源" to track?.fileName, "字幕" to state.text("subtitleName").ifEmpty { state.text("subtitleStatus") })) {
-                    val row = bar().apply { minimumHeight=dp(42) }
-                    row.addView(label(name,12,muted),lp(56,-2))
-                    row.addView(label(value.orEmpty().ifEmpty { "—" },12),lp(0,-2,1f))
-                    copy.addView(row); divider(copy)
-                }
-            }
-            else -> {
-                val model=host.learning
-                val hasLines=model.rendered.any { it.cue.kind==CueKind.DIALOGUE }
-                if(hasLines && !model.audioFailed && !host.libraryAudioFailed) {
-                    scenes=model.rendered.filter { it.cue.kind==CueKind.SCENE }
-                    scene=label("",13,muted).apply { gravity=Gravity.CENTER; page.addView(this,lp()) }
-                    val style=LyricStyle(prefs.text("language","ja"),prefs.optBoolean("ruby",true),
-                        prefs.optInt("font",23),prefs.optDouble("rubyScale",.42).toFloat(),prefs.optBoolean("depth",true),
-                        state.optBoolean("reducedMotion"),ink,color(if(dark) "#c9cdd0" else "#3e464b"),green,wash,paper)
-                    lyrics=NativeLyrics(host,style,model.rendered,model.document?.id=="parallel",
-                        {r->host.seekTo((r.cue.startMs+state.optLong("offset")).coerceIn(0,transport.duration.coerceAtLeast(0)))},
-                        {r->host.correctReading(state.text("offsetKey"),r.cue.id)})
-                    page.addView(lyrics,lp(-1,0,1f))
-                } else {
-                    val message = LyricPlaceholder.forState(model, host.libraryAudioFailed)
-                    val scroll = ScrollView(host).apply { isFillViewport = true }
-                    val block = column().apply { gravity = Gravity.CENTER; setPadding(dp(24),dp(12),dp(24),dp(12)) }
-                    block.addView(label(message.title,18,bold=true).apply { gravity=Gravity.CENTER },lp())
-                    if (message.detail.isNotBlank()) block.addView(label(message.detail,14,muted).apply {
-                        gravity=Gravity.CENTER; setPadding(0,dp(8),0,dp(12))
-                    },lp())
-                    when (message.action) {
-                        LyricRecovery.DIRECTORY -> block.addView(button("授权当前音乐文件夹", host::requestSubtitleDirectory, true),lp(-2,-2))
-                        LyricRecovery.SUBTITLE -> block.addView(button(if (model.subtitleStatus == R.string.himitsu_subtitle_missing) "选择字幕" else "重新选择字幕", host::selectSubtitle, true),lp(-2,-2))
-                        LyricRecovery.AUDIO -> block.addView(button("重新选择音频", {
-                            if (folderPlayer) { if (!back()) host.finish() }
-                            else if (external) host.chooseIncomingAudio() else selectSection("folders")
-                        }, true),lp(-2,-2))
-                        null -> Unit
+                PlayerTab.Info->Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp)){
+                    Row(verticalAlignment=Alignment.CenterVertically){Cover(track,192,Modifier.size(64.dp));Column(Modifier.padding(start=14.dp)){
+                        Label(track?.title ?: "暂无音轨",17,bold=true);Label(track?.artist.orEmpty(),12,muted)
+                    }}
+                    Label(track?.comment.orEmpty().ifEmpty{"本地音频"},14,modifier=Modifier.padding(vertical=20.dp))
+                    for((name,value) in listOf("专辑" to track?.album,"时长" to clock(transport.duration),"来源" to track?.fileName,
+                        "字幕" to learning.subtitleName.ifEmpty {host.getString(learning.subtitleStatus)})){
+                        Row(Modifier.heightIn(min=42.dp),verticalAlignment=Alignment.CenterVertically){Label(name,12,muted,modifier=Modifier.width(56.dp));Label(value.orEmpty().ifEmpty{"—"},12)}
+                        HorizontalDivider(color=line)
                     }
-                    scroll.addView(block); page.addView(scroll,lp(-1,0,1f))
                 }
-                if(hasLines && state.optBoolean("readingBusy")) textBlock(page,"读音生成中")
-                if(hasLines && state.optBoolean("readingFailed")) page.addView(button("自动读音失败，点此重试",{pref("ruby",true)}))
             }
         }
-        seek=slider("播放进度",{ drag,ms->dragging=drag; elapsed?.text=clock(ms) }) { ms->host.seekTo(ms) }
-        val transportPanel = column().apply { setPadding(dp(22),0,dp(22),dp(2)) }
-        seek?.setPadding(dp(6), 0, dp(6), 0)
-        transportPanel.addView(seek,lp(-1,48))
-        val times=bar()
-        elapsed=label("",11,muted);durationLabel=label("",11,muted)
-        times.addView(elapsed);practice=button("复听与书签",{ if(track!=null) go("practice") }).apply {textSize=13f;minHeight=dp(28)}
-        times.addView(practice,lp(0,28,1f));times.addView(durationLabel);transportPanel.addView(times,lp())
-        val controls=bar().apply { gravity=Gravity.CENTER }
-        fun transport(symbol:Int,name:String,enabled:Boolean=true,action:()->Unit) {
-            val b=icon(symbol,name,action).apply {isEnabled=enabled;alpha=if(enabled) 1f else .36f}
-            if (controls.childCount > 0) controls.addView(Space(host), if (external) lp(30,1) else lp(0,1,1f))
-            controls.addView(b,lp(44,46))
-        }
-        if(!external) transport(if(prefs.optBoolean("shuffle")) R.drawable.dls_shuffle else R.drawable.dls_repeat,settings.orderName()){settings.order()}
-        if(!external || folderPlayer) transport(R.drawable.dls_previous,"上一首",track!=null && (!folderPlayer || state.optBoolean("folderCanPrevious"))){host.skipTrack(true)}
-        toggle=icon(R.drawable.dls_play,"播放"){host.togglePlayback()}.apply {
-            imageTintList=ColorStateList.valueOf(Color.WHITE);setPadding(dp(15),dp(15),dp(15),dp(15)); scaleType=ImageView.ScaleType.FIT_CENTER
-            click(this,green,32){host.togglePlayback()};isEnabled=track!=null
-        }
-        if (controls.childCount > 0) controls.addView(Space(host), if (external) lp(30,1) else lp(0,1,1f))
-        controls.addView(toggle,lp(56,56))
-        if(!external || folderPlayer) transport(R.drawable.dls_next,"下一首",track!=null && (!folderPlayer || state.optBoolean("folderCanNext"))){host.skipTrack(false)}
-        if(!external) transport(R.drawable.dls_queue,"打开播放队列"){go("queue")}
-        transportPanel.addView(controls,lp(-1,74)); body.addView(transportPanel,lp()); tick()
-    }
-    fun slider(title:String,preview:(Boolean,Long)->Unit,commit:(Long)->Unit) = SeekBar(ui.host).apply {
-        max=10000;contentDescription=title;progressTintList=ColorStateList.valueOf(ui.green);thumbTintList=ColorStateList.valueOf(ui.green)
-        val rail = ui.shape(ui.line, 2)
-        val fill = android.graphics.drawable.ClipDrawable(ui.shape(ui.green, 2), Gravity.START, android.graphics.drawable.ClipDrawable.HORIZONTAL)
-        progressDrawable = android.graphics.drawable.LayerDrawable(arrayOf(rail, fill)).apply {
-            setId(0, android.R.id.background); setId(1, android.R.id.progress)
-            for (i in 0..1) { setLayerHeight(i, ui.dp(3)); setLayerGravity(i, Gravity.FILL_HORIZONTAL or Gravity.CENTER_VERTICAL) }
-        }
-        thumb = ui.shape(ui.green, 6).apply { setSize(ui.dp(12), ui.dp(12)) }
-        splitTrack = false
-        fun position(value:Int)=value.toLong()*ui.transport.duration/max
-        setOnSeekBarChangeListener(object:SeekBar.OnSeekBarChangeListener {
-            private var tracking = false
-
-            override fun onStartTrackingTouch(s: SeekBar) {
-                tracking = true
-                preview(true, position(s.progress))
+        Column(Modifier.fillMaxWidth().padding(horizontal=22.dp)){
+            SeekTime("播放进度",false)
+            Row(Modifier.fillMaxWidth().heightIn(min=74.dp),horizontalArrangement=if(external) Arrangement.Center else Arrangement.SpaceBetween,verticalAlignment=Alignment.CenterVertically) {
+                if(!external) Tool(if(prefs.shuffle) R.drawable.dls_shuffle else R.drawable.dls_repeat,settings.orderName()){settings.order()}
+                if(!external || folderPlayer) Tool(R.drawable.dls_previous,"上一首",enabled=track!=null && (!folderPlayer || host.canSkip(-1))){host.skipTrack(true)}
+                if(external && folderPlayer) Spacer(Modifier.width(30.dp))
+                val playing=transport.playing
+                Box(Modifier.size(56.dp).clip(RoundedCornerShape(50)).background(green)
+                    .semantics {contentDescription=if(playing) "暂停" else "播放"}.clickable(enabled=track!=null){host.togglePlayback()},contentAlignment=Alignment.Center){
+                    Glyph(if(playing) R.drawable.dls_pause else R.drawable.dls_play_solid,26,Color.White)
+                }
+                if(external && folderPlayer) Spacer(Modifier.width(30.dp))
+                if(!external || folderPlayer) Tool(R.drawable.dls_next,"下一首",enabled=track!=null && (!folderPlayer || host.canSkip(1))){host.skipTrack(false)}
+                if(!external) Tool(R.drawable.dls_queue,"打开播放队列"){go(Page.Queue)}
             }
-            override fun onProgressChanged(s:SeekBar,v:Int,user:Boolean) {
-                if (!user) return
-                val at = position(v)
-                preview(tracking, at)
-                if (!tracking) commit(at)
-            }
-            override fun onStopTrackingTouch(s: SeekBar) {
-                tracking = false
-                val value = position(s.progress)
-                preview(false, value)
-                commit(value)
-            }
-        })
-    }
-    private fun TextView.setIfChanged(next: String) {
-        if (text != next) text = next
-    }
-    fun tick()=with(ui) {
-        if(seek==null) return@with
-        val time=transport.position;val duration=transport.duration;val offset=state.optLong("offset")
-        if (!dragging) {
-            elapsed?.setIfChanged(clock(time))
-            seek?.progress = (time * 10000 / duration.coerceAtLeast(1)).toInt()
-        }
-        durationLabel?.setIfChanged(clock(duration))
-        val playing=transport.playing
-        toggle?.let { if(it.tag!=playing) {it.tag=playing;it.contentDescription=if(playing) "暂停" else "播放"
-            it.setImageResource(if(playing) R.drawable.dls_pause else R.drawable.dls_play_solid)} }
-        practice?.setIfChanged(if (state.optJSONObject("listenRange") != null) "复听中 · 管理" else "复听与书签")
-        lyrics?.time(time,offset,duration)
-        scene?.let { view->
-            val text=scenes.filter { it.cue.activeAt(time-offset,duration) }.joinToString(" · ") { row->
-                when(prefs.text("language")) { "zh"->row.cue.chinese.orEmpty(); "both"->listOfNotNull(row.cue.japaneseText,row.cue.chinese).filter(String::isNotEmpty).joinToString(" / ");else->row.cue.japaneseText }
-            };view.setIfChanged(text);view.visibility=if(text.isEmpty()) View.GONE else View.VISIBLE
         }
     }
 }
-private class SwipeBox(context:Context,val swipe:(Int)->Unit):FrameLayout(context) {
-    private var downX=0f;private var downY=0f
-    override fun dispatchTouchEvent(e:MotionEvent):Boolean {
-        if(e.actionMasked==MotionEvent.ACTION_DOWN){downX=e.x;downY=e.y}
-        if(e.actionMasked==MotionEvent.ACTION_UP && abs(e.x-downX)>64*resources.displayMetrics.density && abs(e.x-downX)>abs(e.y-downY)*1.5f) {
-            val cancelled=MotionEvent.obtain(e);cancelled.action=MotionEvent.ACTION_CANCEL;super.dispatchTouchEvent(cancelled);cancelled.recycle()
-            swipe(if(e.x<downX) 1 else -1);return true
+
+@Composable internal fun NativePlayerScreen.SeekTime(title:String,practice:Boolean){
+    val ms by host.uiModel.position.collectAsState()
+    val duration=transport.duration
+    var preview by remember(current?.id){mutableStateOf<Long?>(null)}
+    val shown=preview ?: ms
+    if(practice) Label("播放位置 · "+clock(shown),13,muted)
+    val fraction = (shown.toFloat() / duration.coerceAtLeast(1)).coerceIn(0f,1f)
+    Box(Modifier.fillMaxWidth().clearAndSetSemantics {
+        contentDescription = title
+        progressBarRangeInfo = ProgressBarRangeInfo(fraction, 0f..1f)
+        setProgress { target ->
+            host.seekTo((duration * target.coerceIn(0f,1f).toDouble()).toLong())
+            true
         }
-        return super.dispatchTouchEvent(e)
+    }) {
+        Slider(
+            value = fraction,
+            onValueChange = { preview = (duration * it.toDouble()).toLong() },
+            modifier = Modifier.fillMaxWidth().height(if(practice) 36.dp else 48.dp),
+            onValueChangeFinished = { preview?.let(host::seekTo); preview=null },
+            thumb = { Spacer(Modifier.size(12.dp).background(green,RoundedCornerShape(50))) },
+            track = { slider ->
+                Box(Modifier.fillMaxWidth().height(3.dp).background(line)) {
+                    Spacer(Modifier.fillMaxHeight().fillMaxWidth(slider.value.coerceIn(0f,1f)).background(green))
+                }
+            }
+        )
     }
-    override fun onTouchEvent(e:MotionEvent)=true
+    if(!practice) Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically){
+        Label(clock(shown),11,muted)
+        Box(Modifier.weight(1f).clickable(enabled=current!=null){go(Page.Practice)}.heightIn(min=28.dp),contentAlignment=Alignment.Center){
+            Label(if(state.range!=null) "复听中 · 管理" else "复听与书签",13,bold=true)
+        }
+        Label(clock(duration),11,muted)
+    }
+}
+
+@Composable private fun NativePlayerScreen.LyricsPage() {
+    val model=learning
+    val hasLines=remember(model.rendered){model.rendered.any {it.cue.kind==CueKind.DIALOGUE}}
+    Column(Modifier.fillMaxSize()){
+        if(hasLines && !model.audioFailed && !state.audioFailed){
+            val scenes=remember(model.rendered){model.rendered.filter { it.cue.kind==CueKind.SCENE }}
+            if(scenes.isNotEmpty()) Scene(scenes)
+            val dark=prefs.theme.dark(state.environment.systemDark)
+            val style=LyricStyle(prefs.language.languageCode,prefs.ruby,prefs.font,prefs.rubyScale,prefs.depth,state.environment.reducedMotion,
+                ink.toArgb(),(if(dark) Color(0xffc9cdd0) else Color(0xff3e464b)).toArgb(),green.toArgb(),
+                (if(dark) Color(0xff282d2a) else Color(0xffeef4f0)).toArgb(),paper.toArgb())
+            val offset=state.subtitles
+            val duration=transport.duration
+            val time=host.uiModel.position.collectAsState()
+            val doc=model.document
+            val latestSeek by rememberUpdatedState<(RenderedCue)->Unit>({r->host.seekTo((r.cue.startMs+offset.offset).coerceIn(0,duration.coerceAtLeast(0)))})
+            val latestCorrect by rememberUpdatedState<(RenderedCue)->Unit>({r->host.correctReading(offset.key,r.cue.id)})
+            key(current?.id,doc?.fingerprint) {
+                AndroidView(
+                    factory = { context -> NativeLyrics(context,style,{latestSeek(it)},{latestCorrect(it)}) },
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    update = { view ->
+                        view.content(model.rendered,style,doc?.id=="parallel")
+                        view.time(time.value,offset.offset,duration)
+                    }
+                )
+            }
+        } else {
+            val msg=LyricPlaceholder.forState(model,state.audioFailed)
+            Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(24.dp),
+                verticalArrangement=Arrangement.Center,horizontalAlignment=Alignment.CenterHorizontally){
+                Label(msg.title,18,bold=true);if(msg.detail.isNotBlank()) Block(msg.detail)
+                when(msg.action){
+                    LyricRecovery.DIRECTORY->Control("授权当前音乐文件夹",primary=true,run=host::requestSubtitleDirectory)
+                    LyricRecovery.SUBTITLE->Control(if(model.subtitleStatus==R.string.himitsu_subtitle_missing) "选择字幕" else "重新选择字幕",primary=true,run=host::selectSubtitle)
+                    LyricRecovery.AUDIO->Control("重新选择音频",primary=true){if(folderPlayer){if(!back()) host.finish()} else if(external) host.chooseIncomingAudio() else select(Section.Folders)}
+                    null->Unit
+                }
+            }
+        }
+        if(hasLines && model.readingBusy) Block("读音生成中")
+        if(hasLines && model.readingFailed) Control("自动读音失败，点此重试"){host.ruby(true)}
+    }
+}
+@Composable private fun NativePlayerScreen.Scene(scenes:List<RenderedCue>){
+    val ms by host.uiModel.position.collectAsState()
+    val text=scenes.filter { it.cue.activeAt(ms-state.subtitles.offset,transport.duration) }.joinToString(" · "){ row ->
+        when(prefs.language){SubtitleMode.CHINESE->row.cue.chinese.orEmpty();SubtitleMode.BILINGUAL->listOfNotNull(row.cue.japaneseText,row.cue.chinese).filter(String::isNotEmpty).joinToString(" / ");else->row.cue.japaneseText}
+    }
+    if(text.isNotEmpty()) Box(Modifier.fillMaxWidth(),contentAlignment=Alignment.Center){Label(text,13,muted)}
 }

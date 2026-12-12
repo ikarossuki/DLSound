@@ -102,6 +102,39 @@ class PlayerInteractorTest {
     }
 
     @Test
+    fun `ducking and sleep fade multiply in either order and pause restores after silencing playback`() {
+        playerInteractor.prepareToPlay(testSource, 0)
+        playerInteractor.play()
+        playerInteractor.setSleepFade(.8f)
+        inOrder.verify(musicPlayerController).setVolume(.8f)
+        audioFocusSubject.onNext(AudioFocusEvent.LOSS_SHORTLY)
+        inOrder.verify(musicPlayerController).setVolume(.4f)
+        playerInteractor.setSleepFade(.6f)
+        inOrder.verify(musicPlayerController).setVolume(.3f)
+        audioFocusSubject.onNext(AudioFocusEvent.GAIN)
+        inOrder.verify(musicPlayerController).setVolume(.6f)
+        audioFocusSubject.onNext(AudioFocusEvent.LOSS_SHORTLY)
+        playerInteractor.pause()
+        inOrder.verify(musicPlayerController).pause()
+        inOrder.verify(musicPlayerController).setVolume(1f)
+        playerInteractor.setSleepFade(.1f)
+        verify(musicPlayerController, never()).setVolume(.1f)
+    }
+
+    @Test
+    fun `cancel fade while ducked retains focus attenuation until gain`() {
+        playerInteractor.prepareToPlay(testSource, 0)
+        playerInteractor.play()
+        audioFocusSubject.onNext(AudioFocusEvent.LOSS_SHORTLY)
+        playerInteractor.setSleepFade(.2f)
+        inOrder.verify(musicPlayerController).setVolume(.1f)
+        playerInteractor.setSleepFade(1f)
+        inOrder.verify(musicPlayerController).setVolume(.5f)
+        audioFocusSubject.onNext(AudioFocusEvent.GAIN)
+        inOrder.verify(musicPlayerController).setVolume(1f)
+    }
+
+    @Test
     fun `only a visible screen or active repeat needs the precise clock`() {
         val periods = mutableListOf<Long>()
         whenever(musicPlayerController.getTrackPositionObservable(any())).thenAnswer {

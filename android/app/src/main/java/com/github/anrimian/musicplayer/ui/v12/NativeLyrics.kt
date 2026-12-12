@@ -56,17 +56,25 @@ internal fun rubyText(pieces: List<ReadingPiece>, show: Boolean, scale: Float): 
 internal data class LyricStyle(val language: String, val ruby: Boolean, val font: Int, val rubyScale: Float,
     val depth: Boolean, val reduced: Boolean, val ink: Int, val muted: Int, val accent: Int, val wash: Int, val surface: Int)
 
-internal class NativeLyrics(context: Context, val style: LyricStyle, rendered: List<RenderedCue>, val parallel: Boolean,
+internal class NativeLyrics(context: Context, initialStyle: LyricStyle,
     private val onSeek: (RenderedCue)->Unit, private val onCorrect: (RenderedCue)->Unit) : FrameLayout(context) {
-    private val rows = rendered.filter { line -> line.cue.kind == CueKind.DIALOGUE && (!parallel ||
-        style.language == "both" || if (style.language == "zh") !line.cue.chinese.isNullOrEmpty() else line.pieces.isNotEmpty()) }
-    private val prefixEnd = LongArray(rows.size)
+    constructor(context: Context, style: LyricStyle, rendered: List<RenderedCue>, parallel: Boolean,
+        onSeek: (RenderedCue)->Unit, onCorrect: (RenderedCue)->Unit) : this(context,style,onSeek,onCorrect) {
+        content(rendered,style,parallel)
+    }
+    private var style = initialStyle
+    private var rendered: List<RenderedCue>? = null
+    private var parallel = false
+    private var timeline = LyricTimeline(emptyList(), false, initialStyle.language)
+    private val rows get() = timeline.rows
+    private val edges = mutableListOf<Pair<View, Boolean>>()
     private val followY get() = ((height - dp(12)) * .46f).roundToInt()
     private val layout = LinearLayoutManager(context)
     private val lyrics = RecyclerView(context)
     private val resume = Button(context, null, android.R.attr.borderlessButtonStyle)
     private val preview = TextView(context)
-    private var active = emptySet<Int>()
+    private var focus = LyricFocus()
+    private val active get() = focus.rows
     private var follow = true
     private var dragging = false
     private var lastFocus = -1
@@ -75,17 +83,12 @@ internal class NativeLyrics(context: Context, val style: LyricStyle, rendered: L
     private fun dp(v: Int) = (v*density).roundToInt()
 
     init {
-        rows.forEachIndexed { i,row -> prefixEnd[i] = maxOf(if(i==0) 0 else prefixEnd[i-1], row.cue.endMs ?: Long.MAX_VALUE) }
         lyrics.layoutManager = layout; lyrics.adapter = Lines(); lyrics.itemAnimator = null
         lyrics.clipToPadding = false; lyrics.overScrollMode = View.OVER_SCROLL_NEVER
         addView(lyrics, LayoutParams(-1,-1).apply { bottomMargin = dp(12) })
         fun edge(size: Int, top: Boolean) {
-            val transparent = style.surface and 0x00ffffff
-            val colors = if (top) intArrayOf(style.surface,transparent) else intArrayOf(transparent,style.surface)
-            val fade = View(context).apply {
-                background = android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM, colors)
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            }
+            val fade = View(context).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+            edges.add(fade to top)
             addView(fade,LayoutParams(-1,dp(size), if (top) Gravity.TOP else Gravity.BOTTOM))
         }
         edge(30,true); edge(20,false)
@@ -110,6 +113,32 @@ internal class NativeLyrics(context: Context, val style: LyricStyle, rendered: L
                 return false
             }
         })
+    }
+    /** The playback clock never rebinds rows. Keep the reader's visible cue across reading/style changes. */
+    fun content(next: List<RenderedCue>, nextStyle: LyricStyle, dualFile: Boolean) {
+        if (rendered === next && style == nextStyle && parallel == dualFile) return
+        val first = layout.findFirstVisibleItemPosition()
+        val anchor = if (follow) null else rows.getOrNull(first)?.cue?.id
+        val top = (layout.findViewByPosition(first)?.top ?: 0) - lyrics.paddingTop
+        rendered = next
+        style = nextStyle
+        parallel = dualFile
+        timeline = LyricTimeline(next, parallel, style.language)
+        for ((edge, upper) in edges) {
+            val transparent = style.surface and 0x00ffffff
+            val colors = if (upper) intArrayOf(style.surface,transparent) else intArrayOf(transparent,style.surface)
+            edge.background = android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM, colors)
+        }
+        resume.setTextColor(style.accent)
+        preview.setTextColor(style.accent)
+        preview.setBackgroundColor(style.wash)
+        focus = LyricFocus()
+        lastFocus = -1
+        lyrics.adapter?.notifyDataSetChanged()
+        if (anchor != null) {
+            val index = rows.indexOfFirst { it.cue.id == anchor }
+            if (index >= 0) layout.scrollToPositionWithOffset(index, top)
+        }
     }
     override fun onSizeChanged(w: Int,h: Int,oldw: Int,oldh: Int) {
         super.onSizeChanged(w,h,oldw,oldh)
@@ -147,22 +176,14 @@ internal class NativeLyrics(context: Context, val style: LyricStyle, rendered: L
     fun time(position:Long,offset:Long,duration:Long) {
         offsetMs=offset
         val at=position-offset
-        var low=0; var high=rows.size
-        while(low<high) { val mid=(low+high) ushr 1; if(rows[mid].cue.startMs<=at) low=mid+1 else high=mid }
-        val now=mutableListOf<Int>()
-        var cursor=low-1
-        while(cursor>=0 && prefixEnd[cursor]>at) {
-            if(rows[cursor].cue.activeAt(at,duration.takeIf { it>0 } ?: Long.MAX_VALUE)) now+=cursor
-            cursor--
-        }
-        val next=now.asReversed().toSet()
-        if(next==active) return
-        val previous=active
-        active=next
-        for (i in previous+next) if ((i in previous)!=(i in next)) lyrics.adapter?.notifyItemChanged(i)
-        val focus=next.firstOrNull() ?: return
-        if(follow && focus!=lastFocus) center(focus,lastFocus>=0)
-        lastFocus=focus
+        val next = timeline.focus(at, duration.takeIf { it > 0 } ?: Long.MAX_VALUE)
+        if (next == focus) return
+        val changed = timeline.affected(focus) + timeline.affected(next)
+        focus = next
+        changed.forEach { lyrics.adapter?.notifyItemChanged(it) }
+        val current = active.firstOrNull() ?: return
+        if (follow && current != lastFocus) center(current,lastFocus >= 0)
+        lastFocus = current
     }
     private class Holder(val box: LinearLayout,val ja: TextView,val zh: TextView):RecyclerView.ViewHolder(box)
     private inner class Lines : RecyclerView.Adapter<Holder>() {
@@ -185,14 +206,17 @@ internal class NativeLyrics(context: Context, val style: LyricStyle, rendered: L
             val entry=rows[i]; val cue=entry.cue
             val jp=entry.pieces.isNotEmpty()
             val jaVisible=(cue.unlabelledText || style.language!="zh") && (!parallel || jp)
-            val zhVisible=!cue.unlabelledText && style.language!="ja" && (!parallel || !cue.chinese.isNullOrBlank())
+            val translation = timeline.translation(i, focus)
+            val zhVisible=!cue.unlabelledText && style.language!="ja" && (!parallel || !translation.isNullOrBlank())
             h.ja.visibility=if(jaVisible) VISIBLE else GONE; h.zh.visibility=if(zhVisible) VISIBLE else GONE
             h.ja.textSize=style.font.toFloat(); h.zh.textSize=if(style.language=="zh") style.font.toFloat() else style.font*.85f
             h.ja.text=if(jp) rubyText(entry.pieces,style.ruby,style.rubyScale) else "暂无日文"
-            h.zh.text=cue.chinese ?: "暂无中文翻译"
+            h.zh.text=translation ?: "暂无中文翻译"
             val current=i in active
             val face = if (current) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
-            h.ja.typeface = face; h.zh.typeface = face
+            val originalCurrent = current && (!timeline.paired || focus.originalActive)
+            h.ja.typeface = if (originalCurrent) face else android.graphics.Typeface.DEFAULT
+            h.zh.typeface = face
             h.zh.setPadding(0, if (jaVisible) dp(5) else 0, 0, 0)
             if (current) {
                 val marker = android.graphics.drawable.GradientDrawable().apply {
@@ -206,7 +230,7 @@ internal class NativeLyrics(context: Context, val style: LyricStyle, rendered: L
                     setLayerGravity(1, Gravity.LEFT or Gravity.CENTER_VERTICAL)
                 }
             } else h.box.setBackgroundColor(android.graphics.Color.TRANSPARENT)
-            h.ja.setTextColor(if(current) style.ink else style.muted); h.zh.setTextColor(if(current) style.ink else style.muted)
+            h.ja.setTextColor(if(originalCurrent) style.ink else style.muted); h.zh.setTextColor(if(current) style.ink else style.muted)
             h.box.contentDescription=listOfNotNull(if(current) "当前台词" else null,if(jaVisible) entry.pieces.joinToString("") { p ->
                 if(style.ruby && !p.reading.isNullOrBlank()) p.text+"（"+p.reading+"）" else p.text } else null,
                 if(zhVisible) h.zh.text.toString() else null).joinToString("，")

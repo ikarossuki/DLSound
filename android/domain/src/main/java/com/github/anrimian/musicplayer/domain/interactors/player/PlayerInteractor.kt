@@ -161,6 +161,7 @@ class PlayerInteractor(
         currentSourceSubject.onNext(Opt(null))
         systemServiceController.stopMusicService(forceStop = true, hideUi = true)
         musicPlayerController.stop()
+        restorePausedVolume()
         playAfterPrepare = false
         isPlayingSubject.onNext(false)
         playerStateSubject.onNext(PlayerState.IDLE)
@@ -228,6 +229,7 @@ class PlayerInteractor(
         systemServiceController.stopMusicService(true)
         playAfterPrepare = false
         musicPlayerController.stop()
+        restorePausedVolume()
         isPlayingSubject.onNext(false)
         playerStateSubject.onNext(PlayerState.STOP)
         stopTracingTrackPosition()
@@ -245,6 +247,7 @@ class PlayerInteractor(
         delayedResumeDisposable?.dispose()
         delayedResumeDisposable = null
         if (isPreparing) {
+            restorePausedVolume()
             playAfterPrepare = false
             return
         }
@@ -314,6 +317,28 @@ class PlayerInteractor(
             return Single.just(currentPosition)
         }
         return musicPlayerController.getTrackPosition()
+    }
+
+    private var focusVolume = 1f
+    private var sleepFade = 1f
+
+    @Synchronized fun setSleepFade(factor: Float) {
+        val next = if (isPlaying()) factor.coerceIn(0f, 1f) else 1f
+        if (next == sleepFade) return
+        sleepFade = next
+        musicPlayerController.setVolume(focusVolume * sleepFade)
+    }
+
+    @Synchronized private fun setFocusVolume(factor: Float) {
+        focusVolume = factor
+        musicPlayerController.setVolume(focusVolume * sleepFade)
+    }
+
+    @Synchronized private fun restorePausedVolume() {
+        if (focusVolume == 1f && sleepFade == 1f) return
+        focusVolume = 1f
+        sleepFade = 1f
+        musicPlayerController.setVolume(1f)
     }
 
     fun setPlaybackSpeed(speed: Float) {
@@ -415,7 +440,7 @@ class PlayerInteractor(
         val isPlaying = isPlayingSubject.value == true
         when (event) {
             AudioFocusEvent.GAIN -> {
-                musicPlayerController.setVolume(1f)
+                setFocusVolume(1f)
                 if (pausedTransient) {
                     pausedTransient = false
                     isPlayingSubject.onNext(true)
@@ -430,7 +455,7 @@ class PlayerInteractor(
             }
             AudioFocusEvent.LOSS_SHORTLY -> {
                 if (isPlaying && settingsRepository.isDecreaseVolumeOnAudioFocusLossEnabled) {
-                    musicPlayerController.setVolume(0.5f)
+                    setFocusVolume(0.5f)
                 }
             }
             AudioFocusEvent.LOSS_TRANSIENT -> {
@@ -570,6 +595,7 @@ class PlayerInteractor(
 
     private fun pauseInternal(capturePosition: Boolean = true) {
         musicPlayerController.pause()
+        restorePausedVolume()
         stopTracingTrackPosition()
         if (capturePosition && isPrepared && appVisible.value == false && listeningRange.value?.value == null) {
             // A background checkpoint can lag the decoder by a second. Publish the actual paused position once.

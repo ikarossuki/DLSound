@@ -172,7 +172,13 @@ internal class LearningViewModel(application: Application, private val libraryMo
                 val component = Components.getAppComponent()
                 val source = component.storageSourceRepository().getStorageSource(id).blockingGet()
                     ?: error("file_unavailable")
-                val uri = component.contentSourceHelper().createUri(source).toString()
+                val uri = component.contentSourceHelper().identityUri(source).toString()
+                val voice = component.compositionsDao().voiceDocument(id)
+                if (voice != null) {
+                    val parent = Uri.parse(voice.parentUri)
+                    return@runCatching Pair(LearningFile(uri,voice.path.substringAfterLast('/'),false,
+                        voice.size,voice.modified,true,parent),voice.parentUri)
+                }
                 val file = runCatching { component.contentSourceHelper().getAsFile(source) }.getOrNull()
                 val folder = file?.let { files.readableParent(it) }
                 Pair(LearningFile(uri, file?.name ?: title, false, audio = true, parentDocument = file?.let(files::parentDocument)), folder)
@@ -186,6 +192,10 @@ internal class LearningViewModel(application: Application, private val libraryMo
                 }.onFailure { failedAudio(R.string.himitsu_file_unavailable) }
             }
         }
+    }
+
+    fun refreshLibraryFile() {
+        libraryTrackId?.let { loadLibraryTrack(it,mutable.value.track?.name.orEmpty()) }
     }
 
     fun openIncoming(uri: Uri) {

@@ -17,14 +17,12 @@ import android.graphics.BitmapFactory
 import android.widget.Toast
 import androidx.appcompat.widget.AppCompatEditText
 import androidx.core.widget.doAfterTextChanged
-import android.widget.LinearLayout
+import androidx.activity.compose.setContent
+import androidx.activity.viewModels
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
@@ -33,23 +31,18 @@ import com.github.anrimian.musicplayer.data.utils.Permissions
 import com.github.anrimian.musicplayer.di.Components
 import com.github.anrimian.musicplayer.domain.Constants.PLAY_QUEUE_MAX_ITEMS_COUNT
 import com.github.anrimian.musicplayer.domain.models.composition.Composition
-import com.github.anrimian.musicplayer.domain.models.composition.CompositionModel
 import com.github.anrimian.musicplayer.domain.models.play_queue.PlayQueueItem
 import com.github.anrimian.musicplayer.domain.models.player.PlayerState
 import com.github.anrimian.musicplayer.ui.learning.*
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import io.reactivex.rxjava3.android.schedulers.AndroidSchedulers
-import io.reactivex.rxjava3.core.Single
 import io.reactivex.rxjava3.disposables.CompositeDisposable
 import io.reactivex.rxjava3.disposables.Disposable
-import io.reactivex.rxjava3.schedulers.Schedulers
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.rx3.await
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
 import org.json.JSONObject
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /** APK-only presentation. All playback/queue/library/subtitle state remains in Android. */
@@ -72,160 +65,122 @@ open class PlayerV12Activity : AppCompatActivity() {
     private lateinit var store: LearningStore
     private val appInfo by lazy { packageManager.getPackageInfo(packageName, 0) }
     private val preferences by lazy { getSharedPreferences("dlsound-player", MODE_PRIVATE) }
-    private val snapshot = JSONObject()
-    private val tracks = ConcurrentHashMap<Long, Composition>()
-    internal var catalog = NativeCatalog(emptyList())
-        private set
-    private val trackJson = ConcurrentHashMap<Long, JSONObject>()
+    internal val layoutMode get() = LayoutMode.from(preferences.getString("layoutMode",null))
+    private var scanJob: kotlinx.coroutines.Job? = null
+    private var observingMedia = false
+    private val rootsKey = LearningStore.VOICE_ROOTS_KEY
+    private fun rootUris() = preferences.getStringSet(rootsKey,emptySet()).orEmpty().toSet()
+    private val voicePicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) runCatching {
+            val wasGranted = contentResolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
+            retain(uri)
+            val edit = preferences.edit().putStringSet(rootsKey,rootUris()+uri.toString())
+            if (!wasGranted) edit.putBoolean("voice-grant/"+uri,true)
+            edit.apply()
+            refreshVoiceRoots()
+        }.onFailure { error("未能保存目录读取权限") }
+    }
+    internal fun pickVoiceRoot() = voicePicker.launch(null)
+    internal fun removeVoiceRoot(uri: String) {
+        preferences.edit().putStringSet(rootsKey,rootUris()-uri).apply()
+        if (preferences.getBoolean("voice-grant/"+uri,false) && uri != store.treeUri &&
+            uri != preferences.getString("lastAudioTree",null)) {
+            runCatching { contentResolver.releasePersistableUriPermission(Uri.parse(uri),Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            preferences.edit().remove("voice-grant/"+uri).apply()
+        }
+        refreshVoiceRoots()
+    }
+    internal fun refreshVoiceRoots() {
+        if (externalView) return
+        scanJob?.cancel()
+        val roots = rootUris().sorted().map { uri ->
+            state.library.roots.entries.find { it.uri == uri } ?: VoiceRoot(uri,
+                runCatching { android.provider.DocumentsContract.getTreeDocumentId(Uri.parse(uri)) }
+                    .getOrDefault(uri).substringAfterLast('/').substringAfterLast(':'))
+        }
+        uiModel.library { it.copy(roots=VoiceRoots(roots,true)) }
+        scanJob = lifecycleScope.launch {
+            try {
+                val entries = withContext(Dispatchers.IO) {
+                    val dao=component.compositionsDao()
+                    VoiceRootScanner(applicationContext,dao).scan(roots).also { VoiceProgress(dao,store.folderPositions).restore() }
+                }
+                uiModel.library { it.copy(roots=VoiceRoots(entries), artworkRevision=it.artworkRevision+1) }
+                model.refreshLibraryFile()
+                publishPermission()
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) {
+                uiModel.library { it.copy(roots=VoiceRoots(roots)) }
+                error("音声目录扫描失败，请重试")
+            }
+        }
+    }
+    internal fun setLayout(mode: LayoutMode) {
+        preferences.edit().putString("layoutMode",mode.id).apply()
+        publishPreferences()
+        screen.layoutChanged(mode)
+    }
+    internal val uiModel: PlayerViewModel by viewModels()
+    private val state get() = uiModel.state.value
+    private val transport get() = uiModel.transport.value
+    private val librarySource = PlayerLibrarySource()
+    private var tracks: Map<Long, Composition> = emptyMap()
+    internal fun backupRows() = state.library.catalog.tracks.associate { it.id.toLong() to it.backupMetadata() }
     private var queue = emptyList<PlayQueueItem>()
-    internal val transport = NativeTransport()
     private var currentItem: Long? = null
     private var positionUpdates: Disposable? = null
-    internal val state: JSONObject get() = snapshot
-    internal val learning: LearningState get() = model.state.value
-    internal val records: StudyRecords get() = store.study
+    internal val learning get() = model.state.value
+    internal val learningFlow get() = model.state
     internal val isExternal get() = externalView
     internal val isFolderPlayer get() = folderView
-    internal fun browser() = JSONObject(preferences.getString("folderBrowser", "{}") ?: "{}")
-    internal fun saveBrowser(tree: Boolean, path: String) {
-        preferences.edit().putString("folderBrowser", obj("tree" to tree, "path" to path).toString()).apply()
+    private fun loadBrowser() {
+        val saved = JSONObject(preferences.getString("folderBrowser", "{}") ?: "{}")
+        uiModel.library { it.copy(browser = BrowserLocation(saved.optBoolean("tree"), saved.text("path"))) }
     }
+    internal fun saveBrowser(tree: Boolean, path: String) {
+        preferences.edit().putString("folderBrowser", json("tree" to tree, "path" to path).toString()).apply()
+        uiModel.library { it.copy(browser = BrowserLocation(tree, path)) }
+    }
+    internal fun refreshStudy() = uiModel.update { it.copy(study = store.study.library()) }
+    internal fun saveWork(work: Work) = saveStudy { store.study.save(work) }
+    internal fun saveMark(mark: Bookmark) = saveStudy { store.study.save(mark) }
+    internal fun deleteMark(key: String) = saveStudy { store.study.update("bookmarks",key,null,false) }
+    private fun saveStudy(write: () -> Boolean): Boolean = runCatching {
+        check(write()) { "未能保存" }
+        refreshStudy()
+        true
+    }.onFailure { error(it.localizedMessage ?: "未能保存") }.getOrDefault(false)
     private var started = false
     private var pickingTrack: String? = null
     private var lastDocument: SubtitleDocument? = null
-    private var lastRendered: List<RenderedCue>? = null
-    private var lastSubtitleStatus = ""
     private var lastNotice = 0
-    internal var libraryAudioFailed = false
-        private set
 
     private val mediaPermission = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { grants ->
         grants.forEach { (permission,granted) -> preferences.edit().putBoolean("asked-"+permission,!granted).apply() }
-        publishPermission(); if (!externalView && Permissions.hasFilePermission(this)) { if (started) component.storageScannerInteractor().rescanStorage() else startLibrary() }
+        publishPermission(); if (!externalView && Permissions.hasFilePermission(this)) { startLibrary() }
     }
-    private var backupBusy=false
-    private fun requireBackupCatalog() {
-        check(Permissions.hasFilePermission(this) && started && !snapshot.optBoolean("libraryLoading",true)
-                && snapshot.optString("sourceError").isEmpty()) { "请先授权并等候曲库成功加载" }
+    internal val backups: PlayerBackupFlow by lazy { PlayerBackupFlow(this,store,preferences,screen) {
+        openBackup.launch(arrayOf("application/json","text/plain","application/octet-stream"))
+    } }
+    private val saveBackup = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri -> backups.exportTo(uri) }
+    internal fun requireBackupCatalog() {
+        check((Permissions.hasFilePermission(this) || state.library.roots.entries.any { it.error.isEmpty() }) && !state.library.roots.scanning && started && !state.library.loading
+                && state.library.error.isEmpty()) { "请先授权并等候曲库成功加载" }
     }
-    private val draft by lazy { RestoreDraft(this) }
-    internal var restoreSession: RestoreSession? = null
-        private set
-    private fun libraryBackup() = LibraryBackup(store, trackJson.toMap(), tracks.toMap())
-    private fun backupOperation(block: suspend () -> Unit) {
-        if (backupBusy) return
-        backupBusy = true
-        lifecycleScope.launch {
-            try { requireBackupCatalog(); block() }
-            catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: Exception) { error("备份操作未完成：" + (e.localizedMessage ?: "请检查文件权限")) }
-            finally { backupBusy = false }
-        }
-    }
-    private val saveBackup = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        if (uri != null) backupOperation {
-            val backup = libraryBackup()
-            val prefs = JSONObject(snapshot.getJSONObject("prefs").toString())
-            prefs.put("treeMode", JSONObject(preferences.getString("folderBrowser","{}")).optBoolean("tree"))
-            val exportFavorites = preferences.getStringSet("favorites",emptySet()).orEmpty().toSet()
+    internal fun libraryBackup() = LibraryBackup(store,backupRows(),tracks,state.library.catalog.aliases)
+    internal suspend fun liveBackupPosition(): com.github.anrimian.musicplayer.data.database.entities.play_queue.FilePositionEntity? {
             val activeId = queue.find { it.itemId == currentItem }?.id
-            val live = if (activeId != null && transport.playing &&
+            return if (activeId != null && transport.playing &&
                 component.playerCoordinator().isPlayingLibrarySource(activeId)) {
                 val ms = player.getTrackPosition().await()
                 if (ms >= 0 && component.playerCoordinator().isPlayingLibrarySource(activeId))
                     com.github.anrimian.musicplayer.data.database.entities.play_queue.FilePositionEntity(activeId, ms, System.currentTimeMillis())
                 else null
             } else null
-            withContext(Dispatchers.IO){
-                val bytes=backup.export(prefs,exportFavorites,live).toString().toByteArray()
-                require(bytes.size<=SafLearningFiles.MAX_BYTES) { "备份超过 8 MB，无法导出" }
-                contentResolver.openOutputStream(uri,"wt")?.use { it.write(bytes) } ?: throw IllegalStateException("无法写入备份文件")
-            }
-
-            MaterialAlertDialogBuilder(dialogContext()).setTitle("导出备份").setMessage("备份文件已保存。").setPositiveButton("完成",null).show()
-        }
     }
-    private fun pickBackup() = openBackup.launch(arrayOf("application/json","text/plain","application/octet-stream"))
-    private fun startRestore() {
-        if (!draft.exists) pickBackup()
-        else screen.menu("恢复备份", listOf("继续上次匹配" to { reviewBackup(null) }, "选择其他备份" to ::pickBackup))
-    }
-    internal val hasRestoreDraft get() = draft.exists
-    internal fun resumeRestore() {
-        if (draft.exists && !snapshot.optBoolean("libraryLoading",true) && snapshot.text("sourceError").isEmpty())
-            reviewBackup(null, reopen = true)
-    }
-    private fun reviewBackup(uri: Uri?, reopen: Boolean = false) = backupOperation {
-        val rows = trackJson.toMap()
-        val backup = libraryBackup()
-        val session = withContext(Dispatchers.IO) {
-            val text = if (uri == null) draft.source() else contentResolver.openInputStream(uri)?.use(SafLearningFiles::readText)
-                ?: throw IllegalStateException("无法读取备份文件")
-            val doc = JSONObject(text)
-            val key = textFingerprint(text)
-            val matches = BackupMatches(doc, rows, draft.choices(key))
-            backup.validateDraft(doc)
-            if (uri != null || draft.keyMissing(key)) draft.saveSource(text,key)
-            RestoreSession(key, doc, matches)
-        }
-        restoreSession = session
-        if (reopen) { if (screen.route.name in setOf("restoreReview","restoreTrack")) screen.render() }
-        else if (uri != null && session.matches.unresolved.isEmpty()) applyRestore(session)
-        else if (screen.route.name == "restoreReview") screen.render() else screen.go("restoreReview")
-    }
-    internal fun chooseBackupTrack(old: String, local: LocalBackupTrack) = backupOperation {
-        val session = restoreSession ?: return@backupOperation
-        val rows = trackJson.toMap()
-        val matches = withContext(Dispatchers.IO) {
-            draft.choose(session.key, old, local)
-            BackupMatches(session.doc, rows, draft.choices(session.key))
-        }
-        restoreSession = session.copy(matches = matches)
-        if (screen.route == NativePage("restoreTrack", old)) screen.back()
-    }
-    internal fun finishRestore() = backupOperation { restoreSession?.let { applyRestore(it) } }
-    private suspend fun applyRestore(session: RestoreSession) {
-        val backup = libraryBackup()
-        val result = withContext(Dispatchers.IO) { backup.restore(session.doc, draft.choices(session.key)) }
-        if (!draft.alreadyApplied(session.key)) {
-            for(key in listOf("theme","language","font","ruby","rubyScale","depth","speed","repeat","shuffle","librarySort")){
-                if(result.preferences.has(key)) preference(obj("key" to key,"value" to result.preferences.get(key)))
-            }
-            if (result.preferences.has("treeMode")) preferences.edit().putString("folderBrowser",
-                obj("tree" to result.preferences.optBoolean("treeMode"),"path" to "").toString()).apply()
-        }
-        preferences.edit().putStringSet("favorites",LibraryBackup.mergedFavorites(preferences,result.favorites)).apply()
+    internal fun reloadRestoredData() {
         publishPreferences(); publishOffset(); model.reloadSubtitle()
-        emit(obj("studyRevision" to System.nanoTime().toString(), "browserRevision" to System.nanoTime().toString()))
-        val locations = trackJson.values.map(LibraryBackup::folderPath).toSet()
-        val roots = mutableSetOf<String>()
-        for (location in locations) {
-            var path = location
-            while (path.isNotEmpty() && roots.add(path)) path = path.substringBeforeLast('/', "")
-        }
-        val works = store.study.list("works")
-        val lostWorks = (0 until works.length()).map(works::getJSONObject).filter { it.getString("key") !in roots }
-        val partial = result.missing.isNotEmpty()
-        val message = buildString {
-            append(if(partial) "已恢复可匹配的资料，剩余音轨可继续补选。" else "恢复完成。")
-            if (result.deferredLists.isNotEmpty()) append("\n等待补选的歌单：" + result.deferredLists.joinToString("、"))
-            if (lostWorks.isNotEmpty()) append("\n请在作品库重新关联目录：" + lostWorks.joinToString("、") { it.getString("name") })
-            if (store.pendingProgress.length() > 0) append("\n仍有 ${store.pendingProgress.length()} 条续听进度等待匹配。")
-        }
-        if (partial) {
-            val rows = trackJson.toMap()
-            restoreSession = withContext(Dispatchers.IO) {
-                draft.markApplied(session.key)
-                session.copy(matches=BackupMatches(session.doc,rows,draft.choices(session.key)))
-            }
-            if (screen.route.name == "restoreReview") screen.render() else screen.go("restoreReview")
-        } else {
-            withContext(Dispatchers.IO) { draft.clear() }
-            restoreSession = null
-            if (screen.route.name == "restoreReview") screen.back()
-        }
-        MaterialAlertDialogBuilder(dialogContext()).setTitle("恢复结果").setMessage(message)
-            .setPositiveButton(if (partial) "继续匹配" else "完成",null).show()
+        refreshStudy(); loadBrowser()
     }
     private val replacementAudio = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null && externalView && !folderView) {
@@ -236,7 +191,7 @@ open class PlayerV12Activity : AppCompatActivity() {
     }
     internal fun chooseIncomingAudio() = replacementAudio.launch(arrayOf("audio/*", "video/mp4"))
     internal fun requestSubtitleDirectory() = treePicker.launch(learning.track?.parentDocument)
-    private val openBackup=registerForActivityResult(ActivityResultContracts.OpenDocument()) { if (it != null) reviewBackup(it) }
+    private val openBackup=registerForActivityResult(ActivityResultContracts.OpenDocument()) { if (it != null) backups.reviewBackup(it) }
     private val treePicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) runCatching {
             contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -292,7 +247,7 @@ open class PlayerV12Activity : AppCompatActivity() {
             preferences.edit().remove("sleep-previous-repeat").apply()
         }
         model = ViewModelProvider(this, object : ViewModelProvider.Factory {
-            override fun <T : ViewModel> create(c: Class<T>): T {
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
                 @Suppress("UNCHECKED_CAST") return LearningViewModel(application, !externalView, externalView && !folderView && !restoreExternal, folderView && !restoreExternal) as T
             }
         })[LearningViewModel::class.java]
@@ -304,14 +259,10 @@ open class PlayerV12Activity : AppCompatActivity() {
         applyPairRule = savedInstanceState?.getBoolean("pairRule") == true
         pickingTrack = savedInstanceState?.getString("pickingTrack")
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        screen = NativePlayerScreen(this, root, savedInstanceState)
-        setContentView(root)
-        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
-            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-            insets
-        }
+        loadBrowser()
+        refreshStudy()
+        screen = NativePlayerScreen(this, savedInstanceState)
+        setContent { screen.Content() }
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (!screen.back()) {
@@ -321,20 +272,16 @@ open class PlayerV12Activity : AppCompatActivity() {
         })
         subscriptions.add(component.playerCoordinator().observeListeningRange(playbackType)
             .observeOn(AndroidSchedulers.mainThread()).subscribe { opt ->
-                emit(obj("listenRange" to opt.value?.let { obj("start" to it.start, "end" to it.end, "passes" to it.passes, "sentence" to it.sentence, "sentenceCount" to it.sentenceCount) }))
+                uiModel.update { it.copy(range = opt.value) }
             })
         publishPreferences(); publishPermission(); publishEnvironment()
         if (!externalView) {
         subscriptions.add(player.getPlayQueueObservable().observeOn(AndroidSchedulers.mainThread()).subscribe({ queue = it; publishQueue() }, { error("播放队列读取失败") }))
         subscriptions.add(player.getCurrentQueueItemObservable().observeOn(AndroidSchedulers.mainThread()).subscribe({ currentItem = it.playQueueItem?.itemId; selectQueueItem() }, {}))
         subscriptions.add(player.getPlayerStateObservable().observeOn(AndroidSchedulers.mainThread()).subscribe({
-            transport.playing=it == PlayerState.PLAY
-            transport.preparing=it == PlayerState.LOADING || it == PlayerState.PREPARING
-            if (libraryAudioFailed != (it is PlayerState.Error)) {
-                libraryAudioFailed = it is PlayerState.Error
-                screen.changed(setOf("audioState"))
-            }
-            screen.transportTick()
+            uiModel.playback(it == PlayerState.PLAY, it == PlayerState.LOADING || it == PlayerState.PREPARING)
+            val failed = it is PlayerState.Error
+            uiModel.update { state -> state.copy(audioFailed = failed) }
             if (it is PlayerState.Error) error("音频播放失败，请检查文件是否可读取")
         }, {}))
         subscriptions.add(player.getPlaybackSpeedObservable().observeOn(AndroidSchedulers.mainThread()).subscribe({ publishPreferences() }, {}))
@@ -342,227 +289,184 @@ open class PlayerV12Activity : AppCompatActivity() {
         subscriptions.add(player.getRandomPlayingObservable().observeOn(AndroidSchedulers.mainThread()).subscribe({ publishPreferences() }, {}))
         subscriptions.add(timer.getSleepTimerCountDownObservable().observeOn(AndroidSchedulers.mainThread()).subscribe({ millis ->
             if(millis == -1L && !timer.isEndOfTrack()) preferences.edit().remove("sleep-previous-repeat").apply()
-            emit(obj("sleep" to if (timer.isEndOfTrack()) obj("mode" to "end") else if (millis >= 0) obj("mode" to "timer", "minutes" to timer.getSleepTimerTime()/60000, "remainingMs" to millis) else obj("mode" to "off")))
+            val setting = when {
+                timer.isEndOfTrack() -> SleepSetting(SleepMode.End)
+                millis >= 0 -> SleepSetting(SleepMode.Timer, timer.getSleepTimerTime()/60000)
+                else -> SleepSetting()
+            }
+            uiModel.update { it.copy(sleep = setting) }
         }, {}))
         } else {
-            emit(obj("externalView" to true, "folderPlayer" to folderView))
             val external = component.learningPlayerInteractor()
             subscriptions.add(external.getPlaybackSpeedObservable().observeOn(AndroidSchedulers.mainThread()).subscribe({ externalSpeed=it; publishPreferences() }, {}))
             subscriptions.add(external.getExternalPlayerRepeatModeObservable().observeOn(AndroidSchedulers.mainThread()).subscribe({ externalRepeat=it; publishPreferences() }, {}))
         }
-        var previousFolderFiles: List<LearningFile>? = null
         lifecycleScope.launch { model.state.collect { state ->
-            if (folderView) {
-                emit(obj("folderLabel" to state.folderLabel, "folderBusy" to state.browsing,
-                    "folderCanGoUp" to state.canGoUp, "folderCanPrevious" to model.canSkip(-1),
-                    "folderCanNext" to model.canSkip(1)))
-                if (previousFolderFiles !== state.files) {
-                    previousFolderFiles = state.files
-                    emit(obj("folderFiles" to JSONArray(state.files.map {
-                        obj("uri" to it.uri, "name" to it.name, "directory" to it.directory)
-                    })))
-                }
-            }
             if (externalView) {
-                val t = state.track
-                val previous=transport.current
-                if (t?.uri!=previous?.id || t!=null && previous?.duration!=state.duration) {
-                    val entries=if(t==null) emptyList() else listOf(NativeQueueEntry("incoming", NativeAudio(obj(
-                        "id" to t.uri,"parentDocument" to t.parentDocument?.toString(),"title" to t.name,
-                        "artist" to if (folderView) "手选文件夹" else "从文件打开","fileName" to t.name,"duration" to state.duration))))
-                    transport.replace(entries,if(t==null) -1 else 0,state.duration)
-                    if (previous?.id != t?.uri) transport.position = state.position
-                    screen.queueChanged(previous?.id!=t?.uri)
+                val file = state.track
+                val previous = transport.current
+                if (file?.uri != previous?.id || file != null && previous?.duration != state.duration) {
+                    val entries = if (file == null) emptyList() else listOf(NativeQueueEntry("incoming",
+                        NativeAudio(file.uri, file.name, if (folderView) "手选文件夹" else "从文件打开",
+                            state.duration, fileName = file.name, parentDocument = file.parentDocument?.toString().orEmpty())))
+                    uiModel.queue(entries, "incoming")
+                    if (previous?.id != file?.uri) uiModel.position(state.position)
                 }
-                transport.playing=state.playing;transport.preparing=state.openingAudio
-                if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) screen.transportTick()
+                uiModel.playback(state.playing,state.openingAudio)
             }
-            if (lastDocument !== state.document || lastRendered !== state.rendered) {
-                if (lastDocument != null && lastDocument?.fingerprint != state.document?.fingerprint) {
+            if (lastDocument !== state.document) {
+                if (lastDocument != null && lastDocument?.fingerprint != state.document?.fingerprint)
                     component.playerCoordinator().clearSentencePractice(playbackType)
-                }
-                val documentChanged = lastDocument !== state.document
-                lastDocument = state.document; lastRendered = state.rendered
-                screen.changed(if (documentChanged) setOf("cues", "document") else setOf("cues"))
-                publishOffset()
+                lastDocument = state.document
             }
+            publishOffset()
             if(state.noticeSequence != lastNotice) { lastNotice = state.noticeSequence; if(state.notice != 0) error(getString(state.notice)) }
-            emit(obj("audioState" to when { state.audioFailed -> "failed"; state.openingAudio -> "opening"; else -> "ready" }))
-            val status = getString(state.subtitleStatus)
-            if (status != lastSubtitleStatus) {
-                lastSubtitleStatus = status
-                val isError = state.subtitleStatus in setOf(R.string.himitsu_subtitle_error,
-                    R.string.himitsu_subtitle_large, R.string.dlsound_supported_subtitles)
-                emit(obj("subtitleStatus" to status, "subtitleFolderNeeded" to
-                    (state.subtitleStatus == R.string.himitsu_subtitle_folder_needed), "subtitleError" to if (isError) status else ""))
-            }
-            emit(obj("manual" to (state.track?.let { store.manualUri(it.uri) != null || store.pairBinding("track",it.uri) != null } == true), "pairRule" to model.hasPairRule(), "subtitleName" to state.subtitleName, "readingBusy" to state.readingBusy, "readingFailed" to state.readingFailed))
         } }
-        if (Permissions.hasFilePermission(this)) startLibrary()
-        screen.render()
+        if (!externalView) { startLibrary(); refreshVoiceRoots() }
         lifecycleScope.launch {
             try {
                 if(withContext(Dispatchers.IO){ LegacyUiPreferences.migrate(this@PlayerV12Activity,store.study) })
-                    screen.changed(setOf("studyRevision","browserRevision"))
+                    { refreshStudy(); loadBrowser() }
             } catch(e:kotlinx.coroutines.CancellationException) { throw e }
             catch(e:Exception) { android.util.Log.w("DLSound","Legacy UI preferences import",e);error("旧版界面数据暂时无法迁移。重新打开时会重试。") }
         }
     }
 
     private fun startLibrary(triggerScan: Boolean = true) {
-        if (started || externalView) return
+        if (externalView) return
+        if (Permissions.hasFilePermission(this) && !observingMedia) {
+            observingMedia = true
+            component.storageScannerInteractor().runStorageObserver()
+            if (triggerScan) component.storageScannerInteractor().rescanStorage()
+        }
+        if (started) return
         started = true
-        emit(obj("libraryLoading" to true, "sourceError" to ""))
+        uiModel.library { it.copy(loading = true, error = "") }
         component.musicServiceInteractor().prepare()
-        component.storageScannerInteractor().runStorageObserver()
-        if (triggerScan) component.storageScannerInteractor().rescanStorage()
-        librarySubscriptions.add(component.libraryRepository().getAllCompositionsObservable(null)
-            .switchMapSingle { items -> Single.fromCallable {
-                val locations = component.compositionsDao().getLibraryFileLocations().associateBy { it.id }
-                val mapped = items.associate { track ->
-                    val location = locations[track.id]
-                    track.id to compositionJson(track)
-                        .put("folder", location?.folder ?: "local")
-                        .put("albumId",location?.albumId?.toString()).put("albumArtist",location?.albumArtist)
-                        .put("discNumber",location?.discNumber).put("trackNumber",location?.trackNumber)
-                        .put("folderName", location?.folder?.substringAfterLast('/') ?: "本地音乐")
-                        .put("fileName", location?.fileName ?: track.title)
-                }
-                Triple(items, mapped, NativeCatalog(items.map { mapped.getValue(it.id) }))
-            }.subscribeOn(Schedulers.io()) }.observeOn(AndroidSchedulers.mainThread())
-             .subscribe({ (items,mapped,indexed) ->
-                tracks.clear(); items.forEach { tracks[it.id]=it }; trackJson.clear(); trackJson.putAll(mapped)
-                catalog = indexed
-                screen.changed(setOf("tracks"))
-                emit(obj("libraryLoading" to false, "sourceError" to "")); publishQueue()
-            }, { emit(obj("libraryLoading" to false, "sourceError" to "音乐库读取失败，请重新授权或刷新")) }))
-        librarySubscriptions.add(component.compositionsDao().observeLibraryPlaylistRows()
-            .observeOn(Schedulers.computation()).map { rows ->
-                JSONArray(rows.groupBy { it.listId }.map { (id,entries) ->
-                    obj("id" to id.toString(), "name" to entries.first().name,
-                        "entryIds" to JSONArray(entries.mapNotNull { it.entryId?.toString() }),
-                        "trackIds" to JSONArray(entries.mapNotNull { it.audioId?.toString() }))
-                })
-            }.observeOn(AndroidSchedulers.mainThread()).subscribe({ emit(obj("playlists" to it)) }, { error("歌单读取失败") }))
+        librarySubscriptions.add(librarySource.catalogs { Permissions.hasFilePermission(this) }
+            .observeOn(AndroidSchedulers.mainThread())
+            .subscribe({ library ->
+                tracks = library.compositions
+                uiModel.library { it.copy(catalog = library.catalog, loading = false, error = "") }
+                publishQueue()
+            }, {
+                uiModel.library { it.copy(loading = false, error = "音乐库读取失败，请重新授权或刷新") }
+            }))
+        librarySubscriptions.add(librarySource.playlists()
+            .observeOn(AndroidSchedulers.mainThread())
+            .subscribe({ playlists ->
+                uiModel.library { it.copy(playlists = playlists) }
+            }, { error("歌单读取失败") }))
     }
-    private fun compositionJson(t: CompositionModel) = obj("id" to t.id.toString(), "title" to t.title, "artist" to (t.artist ?: "未知艺术家"), "album" to (t.album ?: "未知专辑"), "duration" to t.duration, "size" to t.size, "comment" to t.comment, "demo" to false, "folder" to "local", "coverRevision" to t.coverModifyTime)
-    private fun publishQueue() {
-        val previous = transport.current
-        val index = queue.indexOfFirst { it.itemId==currentItem }
-        val entries = queue.map { NativeQueueEntry(it.itemId.toString(),NativeAudio(trackJson[it.id] ?: compositionJson(it))) }
-        transport.replace(entries,index,queue.getOrNull(index)?.duration ?: 0)
-        screen.queueChanged(previous?.id!=transport.current?.id || previous?.title!=transport.current?.title)
-    }
-    private fun selectQueueItem() {
-        val previous=transport.itemId
-        transport.select(transport.entries.indexOfFirst { it.itemId==currentItem?.toString() })
-        if(previous!=transport.itemId) screen.queueChanged(true)
-    }
+    private fun publishQueue() = uiModel.queue(queue.map {
+        NativeQueueEntry(it.itemId.toString(), state.library.catalog.byId[it.id.toString()] ?: it.toPlayerAudio())
+    }, currentItem?.toString())
+    private fun selectQueueItem() = uiModel.select(currentItem?.toString())
     private fun publishPreferences() {
-        val mode = when(store.mode) { SubtitleMode.JAPANESE -> "ja"; SubtitleMode.CHINESE -> "zh"; else -> "both" }
-        emit(obj("prefs" to obj("theme" to store.theme, "language" to mode, "ruby" to store.furigana, "font" to store.fontSize,
-            "rubyScale" to store.rubyScale, "depth" to store.depthEnabled, "librarySort" to preferences.getString("librarySort", "default"), "speed" to if(externalView) externalSpeed else player.getPlaybackSpeed(), "repeat" to when(if (externalView) externalRepeat else player.getRepeatMode()) { 1 -> "all"; 2 -> "one"; else -> "off" }, "shuffle" to (!externalView && player.isRandomPlayingEnabled())),
-            "favorites" to JSONArray(preferences.getStringSet("favorites", emptySet())!!.sorted())))
+        val prefs = PlayerPreferences(PlayerTheme.from(store.theme), store.mode, store.furigana, store.fontSize,
+            store.rubyScale, store.depthEnabled, LibrarySort.from(preferences.getString("librarySort","default")),
+            if(externalView) externalSpeed else player.getPlaybackSpeed(), PlaybackRepeat.from(if(externalView) externalRepeat else player.getRepeatMode()),
+            !externalView && player.isRandomPlayingEnabled(),layoutMode, keepScreenOn = store.keepScreenOn)
+        val favorites = preferences.getStringSet("favorites",emptySet()).orEmpty().toSet()
+        uiModel.update { it.copy(prefs = prefs, library = it.library.copy(favorites = favorites)) }
     }
-    private fun publishPermission() = emit(obj("mediaPermission" to Permissions.hasFilePermission(this), "videoOptional" to (Build.VERSION.SDK_INT>=33), "videoGranted" to (Build.VERSION.SDK_INT<33 || Permissions.hasPermission(this,Manifest.permission.READ_MEDIA_VIDEO)), "treeGranted" to contentResolver.persistedUriPermissions.any { it.isReadPermission && android.provider.DocumentsContract.isTreeUri(it.uri) }))
+    private fun publishPermission() = uiModel.update { it.copy(environment = it.environment.copy(
+        mediaPermission = Permissions.hasFilePermission(this), videoOptional = Build.VERSION.SDK_INT >= 33,
+        videoGranted = Build.VERSION.SDK_INT < 33 || Permissions.hasPermission(this,Manifest.permission.READ_MEDIA_VIDEO),
+        treeGranted = contentResolver.persistedUriPermissions.any { grant -> grant.isReadPermission && android.provider.DocumentsContract.isTreeUri(grant.uri) }
+    )) }
     private fun publishEnvironment() {
         val dark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
-        emit(obj("appVersion" to appInfo.versionName, "buildCode" to appInfo.versionCode,
-            "buildKind" to if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) "调试版" else "正式版",
-            "fontScale" to resources.configuration.fontScale, "systemDark" to dark, "reducedMotion" to (Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f)))
+        uiModel.update { it.copy(environment = it.environment.copy(appVersion = appInfo.versionName.orEmpty(), buildCode = androidx.core.content.pm.PackageInfoCompat.getLongVersionCode(appInfo).toInt(),
+            buildKind = if(applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) "调试版" else "正式版",
+            systemDark = dark, reducedMotion = Settings.Global.getFloat(contentResolver,Settings.Global.ANIMATOR_DURATION_SCALE,1f) == 0f)) }
         val theme = store.theme
         val useDark = theme == "dark" || theme == "system" && dark
-        WindowCompat.getInsetsController(window, screen.root).apply { isAppearanceLightStatusBars = !useDark; isAppearanceLightNavigationBars = !useDark }
-        screen.root.setBackgroundColor(Color.parseColor(if(useDark) "#151719" else "#ffffff"))
+        WindowCompat.getInsetsController(window, window.decorView).apply { isAppearanceLightStatusBars = !useDark; isAppearanceLightNavigationBars = !useDark }
+        window.decorView.setBackgroundColor(Color.parseColor(if(useDark) "#151719" else "#ffffff"))
     }
     private fun publishOffset() {
         val s = model.state.value; val track = s.track; val doc = s.document
-        emit(obj("offsetKey" to if (track != null && doc != null) store.offsetKey(track.uri, doc.fingerprint) else "",
-            "offset" to if(track != null && doc != null) store.offset(track.uri, doc.fingerprint) else 0))
+        val controls = SubtitleControls(
+            if (track != null && doc != null) store.offsetKey(track.uri,doc.fingerprint) else "",
+            if (track != null && doc != null) store.offset(track.uri,doc.fingerprint) else 0,
+            track?.let { store.manualUri(it.uri) != null || store.pairBinding("track",it.uri) != null } == true, model.hasPairRule())
+        uiModel.update { it.copy(subtitles = controls) }
     }
-    internal fun action(action: String, data: JSONObject = JSONObject(), onComplete: (() -> Unit)? = null, onSuccess: ((JSONObject?) -> Unit)? = null) {
-        lifecycleScope.launch {
-            try {
-                when(action) {
-                    "exportBackup", "importBackup" -> {
-                        requireBackupCatalog()
-                        check(!backupBusy) { "请等待备份操作完成" }
-                        if(action=="exportBackup")saveBackup.launch("DL-Sound-backup.json") else startRestore()
-                    }
-                    "moveWork" -> {
-                        check(!backupBusy) { "请等待备份操作完成" }
-                        withContext(Dispatchers.IO) {
-                            check(store.study.move(data.getString("old"),data.getString("dest")))
-                            LibraryProgress(store,component.compositionsDao(),trackJson.toMap()).restore(emptyList())
-                        }
-                        emit(obj("studyRevision" to System.nanoTime().toString()))
-                    }
-                    "workProgress" -> {
-                        val array = data.getJSONArray("ids")
-                        val ids = (0 until array.length()).map { array.getString(it).toLong() }
-                        val saved = withContext(Dispatchers.IO) {
-                            ids.chunked(400).mapNotNull(component.compositionsDao()::latestHeard).maxByOrNull { it.lastHeard }
-                        }
-                        val active = queue.find { it.itemId == currentItem }?.id
-                        val live = active != null && active in ids && transport.playing
-                        onSuccess?.invoke(if (live) obj("id" to active.toString(), "ms" to transport.position)
-                              else obj("id" to saved?.audioId?.toString(), "ms" to saved?.trackPosition))
-                        return@launch
-                    }
-                    "checkUpdate" -> {
-                        val result = withContext(Dispatchers.IO) { ReleaseChannel.check(appInfo.versionName.orEmpty()) }
-                        onSuccess?.invoke(result)
-                        return@launch
-                    }
-                    "openRelease" -> startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(ReleaseChannel.page)))
-                    "closeExternal" -> if(externalView) finish() else Unit
-                    "pref" -> preference(data)
-                    "sleep" -> { timer.stop(); when(data.getString("mode")) {
-                        "timer" -> { timer.setSleepTimerTime(data.getLong("minutes").coerceIn(1,240)*60000); timer.start() }
-                        "end" -> { preferences.edit().putInt("sleep-previous-repeat",player.getRepeatMode()).apply(); timer.stopAtEndOfTrack() }
-                    }; emit(obj("sleep" to data)) }
-                    "pickAudioFolder" -> audioFolderPicker.launch(preferences.getString("lastAudioTree", null)?.let(Uri::parse))
-                    "folderUp" -> if (folderView) model.up()
-                    "folderOpen" -> {
-                        require(folderView && !model.state.value.browsing)
-                        val file = model.state.value.files.firstOrNull { it.uri == data.getString("uri") }
-                        requireNotNull(file) { "文件已变化，请重新打开目录" }
-                        model.open(file)
-                    }
-                    "equalizer" -> {
-                        if (supportFragmentManager.findFragmentByTag("equalizer") == null) {
-                            com.github.anrimian.musicplayer.ui.equalizer.EqualizerDialogFragment().show(supportFragmentManager, "equalizer")
-                        }
-                    }
-                    "requestTree" -> requestSubtitleDirectory()
-                    "requestMedia" -> requestAccess(Permissions.getFilePermissionName())
-                    "requestVideo" -> if(Build.VERSION.SDK_INT>=33) requestAccess(Manifest.permission.READ_MEDIA_VIDEO) else requestAccess(Permissions.getFilePermissionName())
-                    "refresh" -> {
-                        publishPermission()
-                        check(Permissions.hasFilePermission(this@PlayerV12Activity)) { "请先允许访问音乐库" }
-                        librarySubscriptions.clear()
-                        started = false
-                        startLibrary(triggerScan = false)
-                        try {
-                            component.storageScannerInteractor().runRescanStorage().timeout(30, TimeUnit.SECONDS).await()
-                        } catch (e: java.util.concurrent.TimeoutException) {
-                            throw IllegalStateException("刷新超时，请重试", e)
-                        } catch (e: kotlinx.coroutines.CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            throw IllegalStateException("刷新失败，请重试", e)
-                        }
-                    }
-                    "favorite" -> { val values = preferences.getStringSet("favorites",emptySet())!!.toMutableSet(); val value=data.getString("id"); if(!values.add(value)) values.remove(value); preferences.edit().putStringSet("favorites",values).apply(); publishPreferences() }
-                    "playlist" -> playlistAction(data)
-                    else -> throw IllegalArgumentException("不支持的操作")
-                }
-                onSuccess?.invoke(null)
-            } catch (cancel: kotlinx.coroutines.CancellationException) {
-                throw cancel
-            } catch (e: Exception) { error(e.message ?: "操作未完成，请重试") }
-            finally { onComplete?.invoke() }
+    internal fun exportBackup() = operation { requireBackupCatalog(); check(!backups.busy); saveBackup.launch("DL-Sound-backup.json") }
+    internal fun importBackup() = operation { requireBackupCatalog(); check(!backups.busy); backups.startRestore() }
+    internal fun moveWork(old: String, dest: String, done: () -> Unit) = operation(done) {
+        check(!backups.busy) { "请等待备份操作完成" }
+        val rows = backupRows()
+        withContext(Dispatchers.IO) {
+            check(store.study.move(old,dest))
+            LibraryProgress(store,component.compositionsDao(),rows).restore(emptyList())
         }
+        refreshStudy()
+    }
+    internal suspend fun workPosition(ids: List<Long>): WorkPosition? {
+        val aliases=state.library.catalog.aliases
+        val selected=ids.toSet()
+        val all=ids+aliases.filterValues {it in selected}.keys
+        val saved = withContext(Dispatchers.IO) { all.chunked(400).mapNotNull(component.compositionsDao()::latestHeard).maxByOrNull { it.lastHeard } }
+        val active = queue.find { it.itemId == currentItem }?.id?.let { aliases[it] ?: it }
+        return if(active != null && active in ids && transport.playing) WorkPosition(active.toString(), uiModel.position.value)
+            else saved?.let { WorkPosition((aliases[it.audioId] ?: it.audioId).toString(),it.trackPosition) }
+    }
+    internal suspend fun checkUpdate() = withContext(Dispatchers.IO) { ReleaseChannel.check(appInfo.versionName.orEmpty()) }
+    internal fun openRelease() = operation { startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(ReleaseChannel.page))) }
+    internal fun sleep(setting: SleepSetting) = operation {
+        timer.stop()
+        when(setting.mode) {
+            SleepMode.Timer -> { timer.setSleepTimerTime(setting.minutes.coerceIn(1,240)*60000); timer.start() }
+            SleepMode.End -> { preferences.edit().putInt("sleep-previous-repeat",player.getRepeatMode()).apply(); timer.stopAtEndOfTrack() }
+            SleepMode.Off -> Unit
+        }
+        uiModel.update { it.copy(sleep = setting) }
+    }
+    internal fun pickAudioFolder() = audioFolderPicker.launch(preferences.getString("lastAudioTree",null)?.let(Uri::parse))
+    internal fun folderUp() = model.up()
+    internal fun canSkip(direction: Int) = model.canSkip(direction)
+    internal fun folderOpen(file: LearningFile, done: () -> Unit) = operation(done) {
+        require(folderView && !learning.browsing && file in learning.files) { "文件已变化，请重新打开目录" }
+        model.open(file)
+    }
+    internal fun equalizer() {
+        if(supportFragmentManager.findFragmentByTag("equalizer") == null)
+            com.github.anrimian.musicplayer.ui.equalizer.EqualizerDialogFragment().show(supportFragmentManager,"equalizer")
+    }
+    internal fun requestMedia() = requestAccess(Permissions.getFilePermissionName())
+    internal fun requestVideo() = requestAccess(if(Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_VIDEO else Permissions.getFilePermissionName())
+    private var refreshing = false
+    internal fun refresh() {
+        if(refreshing) return
+        refreshing = true
+        operation {
+            try {
+                publishPermission()
+                val hasMedia = Permissions.hasFilePermission(this@PlayerV12Activity)
+                val hasRoots = rootUris().isNotEmpty()
+                check(hasMedia || hasRoots) { "请先添加音声根目录或允许访问音乐库" }
+                if (hasMedia) {
+                    librarySubscriptions.clear()
+                    started = false
+                    startLibrary(triggerScan = false)
+                    component.storageScannerInteractor().runRescanStorage().timeout(30, TimeUnit.SECONDS).await()
+                }
+                if (hasRoots) {
+                    refreshVoiceRoots()
+                    scanJob?.join()
+                }
+                error("刷新完成")
+            } catch(e: java.util.concurrent.TimeoutException) { throw IllegalStateException("刷新超时，请重试",e) }
+            finally { refreshing = false }
+        }
+    }
+    internal fun favorite(id: String) {
+        val values = preferences.getStringSet("favorites",emptySet()).orEmpty().toMutableSet()
+        if (!values.add(id)) values.remove(id)
+        preferences.edit().putStringSet("favorites",values).apply()
+        publishPreferences()
     }
     private fun operation(onSuccess: (() -> Unit)? = null, block:suspend () -> Unit) {
         lifecycleScope.launch {
@@ -600,7 +504,10 @@ open class PlayerV12Activity : AppCompatActivity() {
         val track=requireNotNull(tracks[id]) { "音轨已移除" }
         if(next) player.addCompositionsToPlayNext(listOf(track)).await() else player.addCompositionsToEnd(listOf(track)).await()
     }
-    internal fun removeQueueItem(id:Long) = operation { queue.find { it.itemId==id }?.let { player.removeQueueItem(it).await() };Unit }
+    internal fun removeQueueItem(id: Long) = operation {
+        val item = queue.find { it.itemId == id } ?: return@operation
+        player.removeQueueItem(item).await()
+    }
     internal fun moveQueueItem(id:Long,target:Long)=operation { player.moveItem(id,target).await() }
     internal fun clearQueue()=operation { timer.cancelEndOfTrack();player.clearPlayQueue().await() }
     internal fun practice(key:String,start:Long?=null,end:Long?=null,passes:Int=1,open:Boolean=false,pauseAtEnd:Boolean=false,
@@ -631,7 +538,7 @@ open class PlayerV12Activity : AppCompatActivity() {
                 val track = requireNotNull(state.track)
                 require(document.fingerprint == fingerprint) { "字幕已变化，请重新打开复听面板" }
                 val offset = store.offset(track.uri, document.fingerprint)
-                val position = transport.position
+                val position = uiModel.position.value
                 val bounds = withContext(Dispatchers.Default) { document.practiceSentences(position, duration, offset) }
                 require(model.state.value.document === document && store.offset(track.uri, document.fingerprint) == offset) {
                     "字幕或偏移已变化，请重新开始练习"
@@ -660,7 +567,7 @@ open class PlayerV12Activity : AppCompatActivity() {
     internal fun automaticSubtitles()=model.automaticSubtitle()
     internal fun clearSubtitleRule()=model.clearPairRule()
     internal fun correctReading(key:String,cue:String="")=operation {
-        require(key==snapshot.optString("offsetKey")) { "字幕已变化，请重新选择台词" }
+        require(key==state.subtitles.key) { "字幕已变化，请重新选择台词" }
         showCorrection(cue,-1)
     }
     internal fun setSubtitleOffset(key:String,value:Long)=operation {
@@ -679,48 +586,54 @@ open class PlayerV12Activity : AppCompatActivity() {
             mediaPermission.launch(arrayOf(permission))
         }
     }
-    private fun preference(data: JSONObject) {
-        when(data.getString("key")) {
-            "librarySort" -> {
-                val order = data.getString("value")
-                require(order == "default" || order.matches(Regex("(title|artist|album|duration)-(asc|desc)")))
-                preferences.edit().putString("librarySort", order).apply()
-            }
-            "theme" -> { val v=data.getString("value"); require(v in listOf("light","dark","system")); store.theme=v; publishEnvironment() }
-            "language" -> model.mode(when(data.getString("value")) { "zh" -> SubtitleMode.CHINESE; "both" -> SubtitleMode.BILINGUAL; else -> SubtitleMode.JAPANESE })
-            "ruby" -> model.furigana(data.getBoolean("value"))
-            "font" -> model.font(data.getInt("value").coerceIn(16,40)-store.fontSize)
-            "rubyScale" -> store.rubyScale=data.getDouble("value").toFloat()
-            "depth" -> store.depthEnabled=data.getBoolean("value")
-            "speed" -> data.getDouble("value").toFloat().coerceIn(.5f,2f).let { if(externalView) component.learningPlayerInteractor().setPlaybackSpeed(it) else player.setPlaybackSpeed(it) }
-            "repeat" -> { timer.cancelEndOfTrack(); player.setRepeatMode(when(data.getString("value")){"one"->2;"all"->1;else->0}) }
-            "shuffle" -> player.setRandomPlayingEnabled(data.getBoolean("value"))
-        }; publishPreferences()
+    internal fun sortOrder(order: LibrarySort) {
+        preferences.edit().putString("librarySort",order.id).apply()
+        publishPreferences()
     }
-    private suspend fun playlistAction(d: JSONObject) {
-        val id=d.optString("id").toLongOrNull()
-        when(d.getString("operation")) {
-            "create" -> playlistService.createPlaylist(d.getString("name")).await()
-            "rename" -> playlistService.updatePlaylistName(requireNotNull(id),d.getString("name"))
-            "delete" -> playlistService.deletePlaylist(requireNotNull(id))
-            "add" -> {
-                val list=playlistService.getPlaylistsObservable().firstOrError().await().first { it.id==id }
-                val t=tracks[d.getString("trackId").toLong()] ?: throw IllegalArgumentException("音轨不存在")
-                playlistService.addCompositionsToPlaylist(listOf(t),list,false,true).await()
-            }
-            "remove" -> {
-                val listId=requireNotNull(id)
-                val entry = playlistService.getCompositionsObservable(listId,null).firstOrError().await()
-                    .singleOrNull { it.entryId.toString() == d.getString("entryId") }
-                    ?: throw IllegalArgumentException("歌单条目已变化，请重新选择")
-                playlistService.deleteItemFromPlaylist(entry,listId).await()
-            }
-        }
+    internal fun theme(value: PlayerTheme) { store.theme=value.id; publishEnvironment(); publishPreferences() }
+    internal fun language(value: SubtitleMode) { model.mode(value); publishPreferences() }
+    internal fun ruby(value: Boolean) { model.furigana(value); publishPreferences() }
+    internal fun font(value: Int) { model.font(value.coerceIn(16,40)-store.fontSize); publishPreferences() }
+    internal fun rubyScale(value: Float) { store.rubyScale=value; publishPreferences() }
+    internal fun keepScreenOn(value: Boolean) { store.keepScreenOn = value; publishPreferences() }
+    internal fun depth(value: Boolean) { store.depthEnabled=value; publishPreferences() }
+    internal fun speed(value: Float) {
+        if(externalView) component.learningPlayerInteractor().setPlaybackSpeed(value.coerceIn(.5f,2f)) else player.setPlaybackSpeed(value.coerceIn(.5f,2f))
+        publishPreferences()
+    }
+    internal fun repeatMode(value: PlaybackRepeat) { timer.cancelEndOfTrack(); player.setRepeatMode(value.playerMode); publishPreferences() }
+    internal fun shuffle(value: Boolean) { player.setRandomPlayingEnabled(value); publishPreferences() }
+    internal fun restorePreferences(p: JSONObject) {
+        layoutMode.restored(p).takeIf { it!=layoutMode }?.let(::setLayout)
+        if(p.has("librarySort")) sortOrder(LibrarySort.from(p.getString("librarySort")))
+        if(p.has("theme")) theme(PlayerTheme.from(p.getString("theme")))
+        if(p.has("language")) language(SubtitleMode.entries.find { it.languageCode == p.getString("language") } ?: SubtitleMode.JAPANESE)
+        if(p.has("ruby")) ruby(p.getBoolean("ruby"))
+        if(p.has("font")) font(p.getInt("font"))
+        if(p.has("rubyScale")) rubyScale(p.getDouble("rubyScale").toFloat())
+        p.restoredKeepScreenOn(store.keepScreenOn).takeIf { it != store.keepScreenOn }?.let(::keepScreenOn)
+        if(p.has("depth")) depth(p.getBoolean("depth"))
+        if(p.has("speed")) speed(p.getDouble("speed").toFloat())
+        if(p.has("repeat")) repeatMode(PlaybackRepeat.entries.find { it.id == p.getString("repeat") } ?: PlaybackRepeat.Off)
+        if(p.has("shuffle")) shuffle(p.getBoolean("shuffle"))
+    }
+    internal fun createPlaylist(name: String, done: () -> Unit = {}) = operation(done) { playlistService.createPlaylist(name).await() }
+    internal fun renamePlaylist(id: Long, name: String) = operation { playlistService.updatePlaylistName(id,name) }
+    internal fun deletePlaylist(id: Long, done: () -> Unit) = operation(done) { playlistService.deletePlaylist(id) }
+    internal fun addToPlaylist(id: Long, trackId: Long) = operation {
+        val playlist = playlistService.getPlaylistsObservable().firstOrError().await().first { it.id == id }
+        val track = requireNotNull(tracks[trackId]) { "音轨不存在" }
+        playlistService.addCompositionsToPlaylist(listOf(track),playlist,false,true).await()
+    }
+    internal fun removeFromPlaylist(id: Long, entryId: String) = operation {
+        val entry = playlistService.getCompositionsObservable(id,null).firstOrError().await().singleOrNull { it.entryId.toString() == entryId }
+            ?: throw IllegalArgumentException("歌单条目已变化，请重新选择")
+        playlistService.deleteItemFromPlaylist(entry,id).await()
     }
     private fun showCorrection(cueId: String, index: Int) {
         val s=model.state.value; val document=requireNotNull(s.document) { "当前音轨没有可修正的字幕" }
         val trackUri = s.track?.uri ?: return
-        val position = transport.position - store.offset(trackUri, document.fingerprint)
+        val position = uiModel.position.value - store.offset(trackUri, document.fingerprint)
         val cue = s.rendered.firstOrNull { rendered ->
             rendered.cue.kind == CueKind.DIALOGUE && if (cueId.isEmpty()) {
                 rendered.cue.activeAt(position, s.duration)
@@ -762,35 +675,20 @@ open class PlayerV12Activity : AppCompatActivity() {
             applyOverrideConfiguration(config)
         }
     }
-    internal suspend fun artwork(track: JSONObject, maxSize: Int): Bitmap? = withContext(Dispatchers.IO) {
+    private val artworkIo = Dispatchers.IO.limitedParallelism(2)
+    internal suspend fun artwork(track: NativeAudio, maxSize: Int, root: String, forWork: Boolean): Bitmap? = withContext(artworkIo) {
+        val local = LocalArtwork(this@PlayerV12Activity).find(track,root,forWork,maxSize)
+        if (local != null) return@withContext local
         runCatching {
-            val key = track.optString("id")
-            val uri = key.toLongOrNull()?.let { id ->
+            val uri = track.id.toLongOrNull()?.let { id ->
                 val source = component.storageSourceRepository().getStorageSource(id).blockingGet()
                 component.contentSourceHelper().createUri(requireNotNull(source))
-            } ?: Uri.parse(key)
+            } ?: Uri.parse(track.id)
             val retriever = MediaMetadataRetriever()
             val bytes = try { retriever.setDataSource(this@PlayerV12Activity, uri); retriever.embeddedPicture } finally { retriever.release() }
             if (bytes == null || bytes.size > 8 * 1024 * 1024) return@runCatching null
-            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
-            options.inJustDecodeBounds = false
-            while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize.coerceAtLeast(1) > maxSize * 2)
-                options.inSampleSize = options.inSampleSize.coerceAtLeast(1) * 2
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            LocalArtwork.decode(maxSize) { bytes.inputStream() }
         }.getOrNull()
-    }
-    private fun emit(patch: JSONObject) {
-        val keys = mutableSetOf<String>()
-        patch.keys().forEach { key ->
-            val value = patch.get(key)
-            val old = snapshot.opt(key)
-            if (old != value && (old !is JSONObject && old !is JSONArray || old.toString() != value.toString())) {
-                snapshot.put(key,value)
-                keys += key
-            }
-        }
-        if (keys.isNotEmpty() && ::screen.isInitialized && !isDestroyed) screen.changed(keys)
     }
     internal fun error(text: String) { if (!isDestroyed) Toast.makeText(this, text, Toast.LENGTH_SHORT).show() }
     override fun onStart() {
@@ -799,8 +697,7 @@ open class PlayerV12Activity : AppCompatActivity() {
         val visiblePositions = if (externalView) positions else positions.throttleLatest(200, TimeUnit.MILLISECONDS)
             .observeOn(AndroidSchedulers.mainThread())
         positionUpdates = visiblePositions.subscribe({ position ->
-            transport.position = position.coerceAtLeast(0)
-            screen.transportTick()
+            uiModel.position(position)
         }, { error("无法读取播放进度") })
     }
 
@@ -812,7 +709,7 @@ open class PlayerV12Activity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (::screen.isInitialized) { publishPermission(); publishEnvironment(); if (Permissions.hasFilePermission(this)) startLibrary() }
+        if (::screen.isInitialized) { publishPermission(); publishEnvironment(); refreshStudy(); publishPreferences(); if (Permissions.hasFilePermission(this)) startLibrary() }
     }
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("pairTrack",pairTrack); outState.putString("pairJa",pairJa?.toString())
@@ -820,13 +717,9 @@ open class PlayerV12Activity : AppCompatActivity() {
         screen.save(outState)
         super.onSaveInstanceState(outState)
     }
-    override fun onConfigurationChanged(newConfig: Configuration) { super.onConfigurationChanged(newConfig); publishEnvironment(); screen.schedule() }
+    override fun onConfigurationChanged(newConfig: Configuration) { super.onConfigurationChanged(newConfig); publishEnvironment() }
     override fun onDestroy() {
         subscriptions.clear(); librarySubscriptions.clear()
-        screen.dispose()
         super.onDestroy()
-    }
-    companion object {
-        private fun obj(vararg values: Pair<String,Any?>)=JSONObject().apply { values.forEach { put(it.first,it.second ?: JSONObject.NULL) } }
     }
 }

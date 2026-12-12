@@ -1,75 +1,61 @@
 package com.github.anrimian.musicplayer.ui.v12
 
-import android.content.Context
-import android.os.Bundle
-import android.view.inputmethod.InputMethodManager
-import android.widget.EditText
-import androidx.core.widget.doAfterTextChanged
-import androidx.lifecycle.lifecycleScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.unit.dp
 import com.github.anrimian.musicplayer.ui.learning.DialogueSearch
-import com.github.anrimian.musicplayer.ui.learning.SubtitleDocument
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal class NativeDialogueSearch(private val ui: NativePlayerScreen, saved: Bundle?) {
-    private var query = saved?.getString("dialogue.query").orEmpty()
-    private var document: SubtitleDocument? = null
-    private var index: DialogueSearch? = null
-    private var searchJob: Job? = null
-    fun detach() { searchJob?.cancel(); searchJob = null }
-    fun save(out: Bundle) = out.putString("dialogue.query", query)
-    fun open() = with(ui) {
-        val track = transport.current ?: return@with
-        query = ""
-        resetPosition("lyricSearch" + track.id)
-        go("lyricSearch", track.id)
+@Composable internal fun NativePlayerScreen.DialogueSearchPage(owner: String) {
+    Header("查找台词", "返回本曲字幕")
+    val document = learning.document
+    if (owner != current?.id || document == null || !host.ownsSubtitle(owner)) {
+        Block("当前音轨或字幕已变化，请返回本曲字幕重新查找。")
+        return
     }
-    fun show() = with(ui) {
-        header("查找台词", "返回本曲字幕")
-        val owner = route.key
-        val source = host.learning.document
-        if (owner != transport.current?.id || source == null || !host.ownsSubtitle(owner)) {
-            textBlock(body, "当前音轨或字幕已变化，请返回本曲字幕重新查找。")
-            return@with
+
+    var query by rememberSaveable { mutableStateOf("") }
+    Field(query, { query = it }, "搜索日文或中文台词",
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), focus = true)
+
+    val index = remember(document) { mutableStateOf<DialogueSearch?>(null) }
+    LaunchedEffect(document) {
+        index.value = withContext(Dispatchers.Default) { DialogueSearch(document) }
+    }
+    val results = remember(document, query) { mutableStateOf<List<DialogueSearch.Hit>?>(null) }
+    val lookup = index.value
+    LaunchedEffect(lookup, query) {
+        if (lookup != null && query.isNotBlank()) {
+            results.value = withContext(Dispatchers.Default) { lookup.find(query) }
         }
-        if (source !== document) { document = source; index = null }
-        val field = EditText(host.dialogContext()).apply {
-            fieldStyle(this); isSingleLine = true; hint = "搜索日文或中文台词"; contentDescription = hint
-            setText(query); setSelection(text.length)
-        }
-        body.addView(field, lp(-1,46).apply { setMargins(dp(16),dp(8),dp(16),dp(4)) })
-        val status = label("", 13, muted).apply { setPadding(dp(16),dp(10),dp(16),dp(8)) }
-        body.addView(status, lp())
-        val (list, adapter) = rows(emptyList())
-        fun update(text: String) {
-            detach()
-            adapter.replace(emptyList())
-            if (text.isBlank()) { status.text = "输入关键词查找本曲台词"; return }
-            status.text = "正在查找…"
-            searchJob = host.lifecycleScope.launch {
-                val cached = index
-                val (next, hits) = withContext(Dispatchers.Default) {
-                    val lookup = cached ?: DialogueSearch(source)
-                    lookup to lookup.find(text)
-                }
-                index = next
-                status.text = if (hits.isEmpty()) "没有找到匹配的台词" else "找到 ${hits.size} 句"
-                adapter.replace(hits.map { hit ->
-                    NativeRow(hit.text, hit.context, meta = clock(hit.cue.startMs), profile = true, titleLines = 3) {
-                        if (host.seekDialogue(owner, source, hit.cue.id)) {
-                            (host.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
-                                .hideSoftInputFromWindow(field.windowToken, 0)
-                            returnToLyrics()
-                        } else host.error("音轨或字幕已变化，请重新查找")
-                    }
-                })
-            }
-        }
-        update(query)
-        field.doAfterTextChanged {
-            query = it.toString(); update(query); list.scrollToPosition(0)
+    }
+    val hits = results.value
+    Block(when {
+        query.isBlank() -> "输入关键词查找本曲台词"
+        hits == null -> "正在查找…"
+        hits.isEmpty() -> "没有找到匹配的台词"
+        else -> "找到 ${hits.size} 句"
+    })
+    val scrolling = rememberLazyListState()
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(query) { scrolling.scrollToItem(0) }
+    LazyColumn(state = scrolling, contentPadding = PaddingValues(horizontal = 16.dp)) {
+        items(hits.orEmpty()) { hit ->
+            ListRow(NativeRow(hit.text, hit.context, meta = clock(hit.cue.startMs), profile = true, titleLines = 3) {
+                if (host.seekDialogue(owner,document,hit.cue.id)) {
+                    keyboard?.hide()
+                    returnToLyrics()
+                } else host.error("音轨或字幕已变化，请重新查找")
+            })
         }
     }
 }

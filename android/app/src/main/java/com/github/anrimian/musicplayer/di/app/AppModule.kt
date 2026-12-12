@@ -182,11 +182,13 @@ class AppModule(private val appContext: Context) {
     fun sleepTimerInteractor(
         libraryPlayerInteractor: LibraryPlayerInteractor,
         settingsRepository: SettingsRepository,
-        @Named(DispatcherModule.APP_COMPUTATION_SCOPE) appComputationScope: CoroutineScope
+        playerInteractor: PlayerInteractor,
+        @Named(SchedulerModule.UI_SCHEDULER) scheduler: Scheduler
     ) = SleepTimerInteractor(
         libraryPlayerInteractor,
         settingsRepository,
-        appComputationScope
+        scheduler,
+        playerInteractor::setSleepFade
     )
 
     @Provides

@@ -10,14 +10,14 @@ import org.json.JSONObject
 
 /** User-selected backups use file identity, never the destination's media IDs. */
 internal class LibraryBackup(private val store: LearningStore, private val rows: Map<Long,JSONObject>,
-                             private val tracks: Map<Long,Composition>) {
+                             private val tracks: Map<Long,Composition>, private val aliases: Map<Long,Long> = emptyMap()) {
     private val component = Components.getAppComponent()
     private val playlists = component.playlistsInteractor()
-    private val progress = LibraryProgress(store, component.compositionsDao(), rows)
+    private val progress = LibraryProgress(store, component.compositionsDao(), rows, aliases)
     private fun identity(row:JSONObject)=JSONArray().put(row.getString("fileName")).put(row.getLong("size")).put(row.getLong("duration")).toString()
     private fun path(row:JSONObject) = folderPath(row) + "/" + row.optString("fileName")
     private fun uris():Map<Long,String> = rows.keys.chunked(400).flatMap { ids ->
-        component.storageSourceRepository().getStorageSources(ids).blockingGet().map { (id,source) -> id to component.contentSourceHelper().createUri(source).toString() }
+        component.storageSourceRepository().getStorageSources(ids).blockingGet().map { (id,source) -> id to component.contentSourceHelper().identityUri(source).toString() }
     }.toMap()
 
     suspend fun export(prefs:JSONObject,favorites:Set<String>, live: FilePositionEntity? = null):JSONObject {
@@ -28,10 +28,10 @@ internal class LibraryBackup(private val store: LearningStore, private val rows:
         val lists=JSONArray()
         for(list in playlists.getPlaylistsObservable().firstOrError().await()){
             val members=playlists.getCompositionsObservable(list.id,null).firstOrError().await()
-            lists.put(JSONObject().put("name",list.name).put("members",JSONArray(members.map { it.id.toString() })))
+            lists.put(JSONObject().put("name",list.name).put("members",JSONArray(members.map { (aliases[it.id] ?: it.id).toString() })))
         }
-        return JSONObject().put("format","DLSound/1").put("tracks",catalog).put("favorites",JSONArray(favorites))
-            .put("folderProgress",store.folderPositions.export()).put("progress",progress.export(live)).put("study",store.study.export()).put("playlists",lists).put("preferences",prefs).put("readings",store.backupReadings())
+        return JSONObject().put("format","DLSound/1").put("tracks",catalog).put("favorites",JSONArray(favorites.map { aliases[it.toLongOrNull()]?.toString() ?: it }.distinct()))
+            .put("folderProgress",VoiceProgress(component.compositionsDao(),store.folderPositions).export(live)).put("progress",progress.export(live)).put("study",store.study.export()).put("playlists",lists).put("preferences",prefs).put("readings",store.backupReadings())
     }
 
     data class Result(val favorites:Set<String>,val preferences:JSONObject,val missing:List<String>,val deferredLists:List<String>)
@@ -48,6 +48,7 @@ internal class LibraryBackup(private val store: LearningStore, private val rows:
         for (key in prefs.keys()) {
             val value = prefs.get(key)
             val valid = when (key) {
+                "layoutMode" -> LayoutMode.entries.any { it.id == value }
                 "theme" -> value in listOf("light", "dark", "system")
                 "language" -> value in listOf("ja", "zh", "both")
                 "repeat" -> value in listOf("off", "one", "all")
@@ -55,7 +56,7 @@ internal class LibraryBackup(private val store: LearningStore, private val rows:
                 "font" -> value is Number && value.toDouble() in 16.0..40.0 && value.toDouble() == value.toInt().toDouble()
                 "rubyScale" -> value is Number && value.toDouble() in 0.25..0.75
                 "speed" -> value is Number && value.toDouble() in 0.5..2.0
-                "ruby", "depth", "shuffle", "treeMode" -> value is Boolean
+                "ruby", "depth", "keepScreenOn", "shuffle", "treeMode" -> value is Boolean
                 else -> true
             }
             require(valid) { "备份设置无效：$key" }
@@ -152,7 +153,10 @@ internal class LibraryBackup(private val store: LearningStore, private val rows:
             }
             study?.let { store.study.merge(it, trackPaths, matches.unresolved.map { it.path }.toSet(), chosenPaths.keys.map { it.first }.toSet()) }
             if (incomingProgress != null) progress.restore(incomingProgress, chosenPaths)
-            if (folderProgress != null) store.folderPositions.merge(folderProgress)
+            if (folderProgress != null) {
+                store.folderPositions.merge(folderProgress)
+                VoiceProgress(component.compositionsDao(),store.folderPositions).restore()
+            }
             readingEdit.apply()
         } catch (error: Exception) {
             kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {

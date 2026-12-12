@@ -1,5 +1,7 @@
 package com.github.anrimian.musicplayer.data.database.dao.compositions
 
+import androidx.room.Upsert
+import com.github.anrimian.musicplayer.data.database.entities.composition.VoiceDocument
 import android.annotation.SuppressLint
 import androidx.room.Dao
 import androidx.room.MapColumn
@@ -34,6 +36,48 @@ data class LibraryFileLocation(val id: Long, val folder: String, val fileName: S
 
 @Dao
 interface CompositionsDao {
+
+    @Query("SELECT * FROM voice_documents")
+    fun voiceDocuments(): List<VoiceDocument>
+
+    @Query("SELECT * FROM voice_documents WHERE audioId = :id AND uri IS NOT NULL")
+    fun voiceDocument(id: Long): VoiceDocument?
+
+    @Query("SELECT * FROM voice_documents WHERE audioId IN (:ids) AND uri IS NOT NULL")
+    fun voiceDocuments(ids: List<Long>): List<VoiceDocument>
+
+    @Upsert
+    fun putVoiceDocument(document: VoiceDocument)
+
+    @Query("UPDATE voice_documents SET uri = NULL WHERE path = :path")
+    fun disableVoiceDocument(path: String)
+
+    @Query("""UPDATE compositions SET duration=:duration, size=:size, modifiedTime=:modified,
+        coverModifyTime=:modified, corruptionType=NULL WHERE id=:id AND initialSource=4""")
+    fun updateVoiceMetadata(id: Long, duration: Long, size: Long, modified: Long)
+
+    /** Removing a root hides its documents without deleting playlists or listening positions. */
+    @Transaction
+    fun syncVoiceDocuments(documents: List<VoiceDocument>, mediaIds: Map<String, Long>) {
+        val old = voiceDocuments().associateBy { it.path }
+        val active = documents.associateBy { it.path }
+        for (previous in old.values) {
+            if (previous.uri != null && previous.path !in active) disableVoiceDocument(previous.path)
+        }
+        for (doc in active.values) {
+            val previous = old[doc.path]
+            val name = doc.path.substringAfterLast('/')
+            val id = previous?.audioId ?: mediaIds[doc.path] ?: insert(null,null,null,
+                name.substringBeforeLast('.'),null,null,null,null,name,doc.duration,doc.size,null,
+                System.currentTimeMillis(),doc.modified,doc.modified,null,0,doc.modified,
+                LocalFileStatus.AVAILABLE,null,InitialSource.SAF)
+            val bound = doc.copy(audioId = id)
+            if (previous != bound) {
+                putVoiceDocument(bound)
+                updateVoiceMetadata(id,doc.duration,doc.size,doc.modified)
+            }
+        }
+    }
 
     @Query("""WITH RECURSIVE paths(id, path) AS (
         SELECT f.id, v.path FROM folders f JOIN volumes v ON v.id = f.volumeId
@@ -177,7 +221,7 @@ interface CompositionsDao {
     """)
     fun getAudioFileInfo(id: Long): AudioFileInfo
 
-    @RawQuery(observedEntities = [ CompositionEntity::class, ArtistEntity::class, AlbumEntity::class ])
+    @RawQuery(observedEntities = [ CompositionEntity::class, ArtistEntity::class, AlbumEntity::class, VoiceDocument::class ])
     fun getCompositionsObservable(query: SupportSQLiteQuery): Observable<List<Composition>>
 
     @RawQuery(observedEntities = [ CompositionEntity::class, ArtistEntity::class, AlbumEntity::class ])
@@ -277,7 +321,7 @@ interface CompositionsDao {
             compositions.pathModifyTime AS pathModifyTime,
             compositions.localFileStatus AS localFileStatus,
             compositions.initialSource AS initialSource
-        FROM compositions
+        FROM compositions WHERE initialSource <> 4
         LIMIT :pageSize
         OFFSET :pageIndex * :pageSize
     """)
@@ -752,7 +796,7 @@ interface CompositionsDao {
                 compositions.addedTime AS addedTime,
                 compositions.modifiedTime AS modifiedTime,
                 compositions.coverModifyTime AS coverModifyTime,
-                storageId IS NOT NULL AS isFileExists,
+                (storageId IS NOT NULL OR EXISTS (SELECT 1 FROM voice_documents vd WHERE vd.audioId=compositions.id AND vd.uri IS NOT NULL)) AS isFileExists,
                 initialSource AS initialSource,
                 compositions.localFileStatus AS fileStatus,
                 compositions.corruptionType AS corruptionType
